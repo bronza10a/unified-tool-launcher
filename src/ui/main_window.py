@@ -1,0 +1,2271 @@
+"""Main application window wiring sidebar, lazy views, GitHub updater, Command Palette, hotkey, scheduler, and tray."""
+
+from __future__ import annotations
+
+import threading
+import time
+import webbrowser
+from pathlib import Path
+from typing import Callable
+
+from PyQt6.QtCore import QEvent, QMetaObject, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QCloseEvent, QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.action_journal import get_action_journal
+from src.hotkey_manager import GlobalHotkeyManager
+from src.i18n import set_language, tr
+from src.logger import get_logger
+from src.models import (
+    TOGGLEABLE_SECTION_IDS,
+    AppSettings,
+    CategoryItem,
+    ProfileItem,
+    ThemeConfig,
+    ToolItem,
+    ToolStatus,
+    default_categories,
+)
+from src.notifications import NotificationManager
+from src.paths import (
+    copy_user_data,
+    create_portable_data_dir,
+    get_data_dir_info,
+    get_resource_path,
+    is_frozen,
+    set_custom_data_dir,
+)
+from src.process_manager import ProcessManager
+from src.scheduler import TaskScheduler
+from src.self_updater import (
+    LAUNCHER_GITHUB_REPO_URL,
+    LauncherUpdateCheckResult,
+    check_launcher_github_update,
+    download_launcher_github_update,
+    launch_offline_self_update,
+)
+from src.version import APP_VERSION
+from src.storage import (
+    load_profiles,
+    load_settings,
+    load_tools,
+    save_profiles,
+    save_settings,
+    save_tools,
+)
+from src.theme_engine import ThemeEngine, generate_qss
+from src.ui.card_popover import CardDropdownPopover
+from src.ui.flow_layout import FlowLayout
+from src.ui.frameless_window import FramelessBaseWindow
+from src.ui.sidebar import Sidebar
+from src.ui.tool_card import AddToolCard, CATEGORY_LABELS, ToolCard
+from src.ui.tray_manager import TrayManager
+from src.win_utils import (
+    allow_activate_message,
+    is_admin,
+    open_in_explorer,
+    relaunch_as_admin,
+    set_window_taskbar_icon,
+)
+
+_log = get_logger("main_window")
+
+PAGE_TITLES = {
+    "all": ("Все инструменты", "Клик по карточке — быстрый запуск/остановка, стрелка v — действия"),
+    "dpi": ("DPI / Сеть", "Утилиты обхода блокировок, прокси и сетевые скрипты"),
+    "apps": ("Приложения", "Десктопные программы и мессенджеры"),
+    "games": ("Игры", "Игровые лаунчеры и клиенты"),
+    "other": ("Прочее", "Остальные скрипты и утилиты"),
+}
+
+
+def build_fallback_app_icon(accent_hex: str = "#6C8CFF") -> QIcon:
+    ico_path = get_resource_path("assets/app.ico")
+    if ico_path.exists():
+        ic = QIcon(str(ico_path))
+        if not ic.isNull() and not ic.pixmap(32, 32).isNull():
+            return ic
+    ic = QIcon()
+    for sz in (16, 32, 48, 64):
+        pix = QPixmap(sz, sz)
+        pix.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        scale = sz / 64.0
+        p.setBrush(QColor(accent_hex))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(
+            int(round(4 * scale)),
+            int(round(4 * scale)),
+            int(round(56 * scale)),
+            int(round(56 * scale)),
+            16 * scale,
+            16 * scale,
+        )
+        p.setBrush(QColor("#FFFFFF"))
+        for rx, ry in ((18, 18), (34, 18), (18, 34), (34, 34)):
+            p.drawRoundedRect(
+                int(round(rx * scale)),
+                int(round(ry * scale)),
+                int(round(12 * scale)),
+                int(round(12 * scale)),
+                4 * scale,
+                4 * scale,
+            )
+        p.end()
+        ic.addPixmap(pix)
+    return ic
+
+
+class MainWindow(FramelessBaseWindow):
+    github_check_done = pyqtSignal(list)
+    github_single_check_done = pyqtSignal(str, bool, str, object, str)
+    github_update_done = pyqtSignal(str, bool, str)
+    github_update_progress = pyqtSignal(str, int, str)
+    launcher_update_check_done = pyqtSignal(object, bool)
+    launcher_update_download_progress = pyqtSignal(int, str)
+    launcher_update_download_done = pyqtSignal(bool, object, object, str)
+    _uncaught_error_sig = pyqtSignal(str, str)
+
+    def __init__(
+        self,
+        *,
+        initial_settings: AppSettings | None = None,
+        startup_t0: float | None = None,
+    ) -> None:
+        super().__init__(title="Unified Tool Launcher")
+        self._startup_t0 = startup_t0 or time.perf_counter()
+        self.resize(1220, 780)
+        self._force_quit = False
+
+        # Load state & core services
+        self.settings: AppSettings = initial_settings if initial_settings is not None else load_settings()
+        set_language(self.settings.language)
+        self.tools: list[ToolItem] = load_tools()
+        self.profiles: list[ProfileItem] = load_profiles()
+        self.theme_engine = ThemeEngine()
+        self.active_theme: ThemeConfig = self._compute_active_theme()
+
+        self.app_icon = build_fallback_app_icon(self.active_theme.accent)
+        self.setWindowIcon(self.app_icon)
+        app = QApplication.instance()
+        if app is not None:
+            app.setWindowIcon(self.app_icon)
+        self.title_bar.set_icon_pixmap(self.app_icon.pixmap(20, 20))
+        self._win_icon_applied = False
+
+        self.process_manager = ProcessManager(poll_interval_ms=self.settings.poll_interval_ms, parent=self)
+        self.process_manager.set_tools(self.tools)
+        self.process_manager.status_changed.connect(self._on_status_changed)
+        self.process_manager.log_emitted.connect(self._on_log_emitted)
+        self.process_manager.profile_finished.connect(self._on_profile_finished)
+
+        self._uncaught_error_sig.connect(self._show_nonfatal_error)
+        self.journal = get_action_journal()
+        self._register_undo_handlers()
+
+        # Debounced settings save
+        self._settings_save_timer = QTimer(self)
+        self._settings_save_timer.setSingleShot(True)
+        self._settings_save_timer.setInterval(400)
+        self._settings_save_timer.timeout.connect(lambda: save_settings(self.settings))
+
+        # Scheduler (non-overlapping periodic jobs)
+        self.scheduler = TaskScheduler(parent=self)
+        self._register_scheduler_jobs()
+        self.scheduler.job_finished.connect(self._on_scheduler_job_done)
+
+        self._cards: dict[str, ToolCard] = {}
+        self._add_card: AddToolCard | None = None
+        self._gh_card_states: dict[str, tuple[str, str]] = {}
+        self._last_qss: str = ""
+        self._current_category = "all"
+        self._search_text = ""
+
+        # Lazy view registry (P3: fast startup, heavy views created on first open)
+        self._views: dict[str, QWidget] = {}
+        self._view_factories: dict[str, Callable[[], QWidget]] = {
+            "profiles": self._create_profiles_view,
+            "sys_monitor": self._create_sys_monitor_view,
+            "startup": self._create_startup_view,
+            "software": self._create_software_view,
+            "disk_health": self._create_disk_health_view,
+            "net_diag": self._create_net_diag_view,
+            "disk_sweep": self._create_disk_sweep_view,
+            "scheduler": self._create_scheduler_view,
+            "journal": self._create_journal_view,
+            "logs": self._create_logs_view,
+            "settings": self._create_settings_view,
+        }
+
+        # Layout inside body_widget
+        body_layout = QHBoxLayout(self.body_widget)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+
+        self.sidebar = Sidebar(
+            self.settings.categories,
+            self.body_widget,
+            disabled_sections=self.settings.disabled_sections,
+        )
+        self.sidebar.nav_changed.connect(self._on_nav_changed)
+        self.sidebar.add_category_requested.connect(self._add_category)
+        self.sidebar.manage_categories_requested.connect(self._manage_categories)
+        self.sidebar.edit_category_requested.connect(self._edit_category)
+        self.sidebar.delete_category_requested.connect(self._delete_category)
+        self.sidebar.move_category_requested.connect(self._move_category)
+        self.sidebar.section_toggled.connect(self._on_sidebar_section_toggled)
+        self.sidebar.all_sections_toggled.connect(self._on_sidebar_all_sections_toggled)
+        self.sidebar.manage_sections_requested.connect(lambda: self.open_settings_section("sections"))
+        body_layout.addWidget(self.sidebar)
+
+        self.stack = QStackedWidget(self.body_widget)
+        self.stack.setObjectName("ContentArea")
+        self.stack.setMinimumSize(0, 0)
+        self.stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        body_layout.addWidget(self.stack, 1)
+
+        # Page 0: Tools Grid (always created immediately for instant startup)
+        self.grid_page = QWidget()
+        self.grid_page.setObjectName("ContentArea")
+        gp_layout = QVBoxLayout(self.grid_page)
+        gp_layout.setContentsMargins(24, 20, 24, 16)
+        gp_layout.setSpacing(12)
+
+        header_row = QHBoxLayout()
+        h_col = QVBoxLayout()
+        h_col.setSpacing(2)
+        self.page_title = QLabel(tr("page.all.title"))
+        self.page_title.setObjectName("PageTitle")
+        self.page_subtitle = QLabel(tr("page.all.subtitle"))
+        self.page_subtitle.setObjectName("PageSubtitle")
+        h_col.addWidget(self.page_title)
+        h_col.addWidget(self.page_subtitle)
+        header_row.addLayout(h_col, 1)
+
+        self.launcher_update_btn = QPushButton(tr("header.check_launcher_update"))
+        self.launcher_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.launcher_update_btn.setToolTip(
+            "Проверить обновление самого лаунчера на GitHub (bronza10a/unified-tool-launcher)"
+        )
+        self.launcher_update_btn.clicked.connect(self._on_header_launcher_update_clicked)
+        header_row.addWidget(self.launcher_update_btn)
+
+        self.gh_check_all_btn = QPushButton("↻ Проверить GitHub")
+        self.gh_check_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.gh_check_all_btn.setToolTip("Проверить обновления для всех карточек из GitHub")
+        self.gh_check_all_btn.clicked.connect(lambda: self._run_github_update_check(manual=True))
+        self.gh_check_all_btn.setVisible(any(t.source_type == "github_releases" for t in self.tools))
+        header_row.addWidget(self.gh_check_all_btn)
+
+        self.data_dir_btn = QPushButton("📁 Папка data")
+        self.data_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.data_dir_btn.setToolTip("Проверить, создать или выбрать вручную папку данных data\\")
+        self.data_dir_btn.clicked.connect(self._open_data_dir_dialog)
+        header_row.addWidget(self.data_dir_btn)
+
+        self.admin_btn = QPushButton("🛡 Админ" if is_admin() else "🛡 От админа")
+        self.admin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        if is_admin():
+            self.admin_btn.setObjectName("SuccessBtn")
+            self.admin_btn.setEnabled(False)
+            self.admin_btn.setToolTip("Лаунчер уже запущен с правами администратора")
+        else:
+            self.admin_btn.setToolTip("Перезапустить лаунчер от имени администратора (UAC)")
+            self.admin_btn.clicked.connect(self._relaunch_as_admin)
+        header_row.addWidget(self.admin_btn)
+
+        self.palette_btn = QPushButton(tr("header.command_palette"))
+        self.palette_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.palette_btn.setToolTip("Быстрый поиск команд, инструментов и файлов (Ctrl+K)")
+        self.palette_btn.clicked.connect(self.open_command_palette)
+        header_row.addWidget(self.palette_btn)
+        gp_layout.addLayout(header_row)
+
+        # Compact banner shown on home page if portable data\ folder is missing next to launcher
+        self.data_banner = QFrame(self.grid_page)
+        self.data_banner.setObjectName("PanelCard")
+        db_l = QHBoxLayout(self.data_banner)
+        db_l.setContentsMargins(14, 10, 14, 10)
+        db_l.setSpacing(8)
+        self.data_banner_lbl = QLabel()
+        self.data_banner_lbl.setWordWrap(True)
+        db_l.addWidget(self.data_banner_lbl, 1)
+
+        self.btn_banner_create_data = QPushButton("Создать data\\ рядом")
+        self.btn_banner_create_data.setObjectName("AccentBtn")
+        self.btn_banner_create_data.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_banner_create_data.clicked.connect(self._quick_create_portable_data)
+        db_l.addWidget(self.btn_banner_create_data)
+
+        self.btn_banner_pick_data = QPushButton("Указать папку...")
+        self.btn_banner_pick_data.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_banner_pick_data.clicked.connect(self._quick_pick_custom_data)
+        db_l.addWidget(self.btn_banner_pick_data)
+
+        self.btn_banner_diff = QPushButton("В чём разница?")
+        self.btn_banner_diff.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_banner_diff.clicked.connect(self._open_data_dir_dialog)
+        db_l.addWidget(self.btn_banner_diff)
+
+        self.btn_banner_close = QPushButton("✕")
+        self.btn_banner_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_banner_close.setToolTip("Скрыть уведомление")
+        self.btn_banner_close.setFixedWidth(30)
+        self.btn_banner_close.clicked.connect(self._dismiss_data_banner)
+        db_l.addWidget(self.btn_banner_close)
+
+        self._data_banner_dismissed = False
+        self._refresh_data_dir_ui()
+        gp_layout.addWidget(self.data_banner)
+
+        # Compact banner shown when a newer launcher version is found on GitHub
+        self.launcher_update_banner = QFrame(self.grid_page)
+        self.launcher_update_banner.setObjectName("PanelCard")
+        ub_l = QHBoxLayout(self.launcher_update_banner)
+        ub_l.setContentsMargins(14, 10, 14, 10)
+        ub_l.setSpacing(8)
+        self.launcher_update_banner_lbl = QLabel()
+        self.launcher_update_banner_lbl.setWordWrap(True)
+        ub_l.addWidget(self.launcher_update_banner_lbl, 1)
+
+        self.btn_banner_update_now = QPushButton("Обновить сейчас")
+        self.btn_banner_update_now.setObjectName("AccentBtn")
+        self.btn_banner_update_now.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_banner_update_now.clicked.connect(self._install_found_launcher_update)
+        ub_l.addWidget(self.btn_banner_update_now)
+
+        self.btn_banner_update_details = QPushButton("Подробнее")
+        self.btn_banner_update_details.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_banner_update_details.clicked.connect(lambda: self.open_settings_section("updates"))
+        ub_l.addWidget(self.btn_banner_update_details)
+
+        self.btn_banner_update_close = QPushButton("✕")
+        self.btn_banner_update_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_banner_update_close.setToolTip("Скрыть уведомление")
+        self.btn_banner_update_close.setFixedWidth(30)
+        self.btn_banner_update_close.clicked.connect(self._dismiss_launcher_update_banner)
+        ub_l.addWidget(self.btn_banner_update_close)
+
+        self._launcher_update_banner_dismissed = False
+        self.launcher_update_banner.hide()
+        gp_layout.addWidget(self.launcher_update_banner)
+
+        self.cards_scroll = QScrollArea(self.grid_page)
+        self.cards_scroll.setWidgetResizable(True)
+        self.cards_scroll.verticalScrollBar().valueChanged.connect(lambda: self.popover.close_popover())
+
+        self.cards_container = QWidget()
+        self.cards_container.setObjectName("CardsScrollContent")
+        self.cards_flow = FlowLayout(self.cards_container, margin=20, h_spacing=22, v_spacing=22)
+        self.cards_scroll.setWidget(self.cards_container)
+        gp_layout.addWidget(self.cards_scroll, 1)
+        self.stack.addWidget(self.grid_page)
+
+        # Overlay popover for card actions
+        self.popover = CardDropdownPopover(self.container)
+        self.popover.start_stop_clicked.connect(self._toggle_tool)
+        self.popover.restart_clicked.connect(self._restart_tool)
+        self.popover.open_location_clicked.connect(self._open_location)
+        self.popover.open_processes_clicked.connect(self._open_tool_processes)
+        self.popover.script_selected.connect(self._change_tool_script)
+        self.popover.manage_scripts_clicked.connect(self._manage_tool_scripts)
+        self.popover.open_logs_clicked.connect(self._open_tool_logs)
+        self.popover.launch_console_clicked.connect(self._launch_tool_console)
+        self.popover.autostart_toggled.connect(self._set_tool_autostart)
+        self.popover.stop_mode_changed.connect(self._set_tool_stop_mode)
+        self.popover.edit_clicked.connect(self._edit_tool)
+        self.popover.delete_clicked.connect(self._delete_tool)
+        self.popover.update_now_clicked.connect(self._update_github_tool)
+        self.popover.check_update_clicked.connect(self._check_single_github_tool)
+        self.popover.switch_version_clicked.connect(self._switch_github_version)
+        self.popover.rollback_clicked.connect(self._rollback_github_tool)
+        self.popover.auto_update_toggled.connect(self._set_tool_auto_update)
+        self.popover.closed.connect(self._on_popover_closed)
+
+        # Shortcuts & search
+        self.title_bar.search_input.textChanged.connect(self._on_search_changed)
+        self._palette_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
+        self._palette_shortcut.activated.connect(self.open_command_palette)
+
+        # Tray & Notifications
+        self.tray_manager = TrayManager(self.app_icon, self)
+        self.tray_manager.set_disabled_sections(self.settings.disabled_sections)
+        self.tray_manager.set_profiles(self.profiles)
+        self.tray_manager.show_requested.connect(self._restore_from_tray)
+        self.tray_manager.command_palette_requested.connect(self._summon_palette_from_tray)
+        self.tray_manager.navigate_requested.connect(self._navigate_from_tray)
+        self.tray_manager.run_profile_requested.connect(self._on_run_profile)
+        self.tray_manager.stop_all_requested.connect(self._stop_all)
+        self.tray_manager.stop_all_and_exit_requested.connect(self._stop_all_and_exit)
+        self.tray_manager.exit_requested.connect(self._quit_app)
+        self.tray_manager.check_updates_requested.connect(lambda: self.check_launcher_update(manual=True))
+        self.tray_manager.show()
+
+        self.notifications = NotificationManager(self.tray_manager.notify, lambda: self.settings)
+
+        # Global hotkey & single-instance activation filter (Feature B / P9)
+        self.hotkey_manager = GlobalHotkeyManager(self)
+        self.hotkey_manager.install(app)
+        self.hotkey_manager.triggered.connect(self._toggle_window_hotkey)
+        self.hotkey_manager.activate_requested.connect(self.restore_and_activate)
+
+        # Apply initial theme & populate cards
+        self.apply_theme(self.active_theme)
+        self._rebuild_cards()
+
+        # Background GitHub update checker (kept per user request; non-blocking)
+        self._gh_check_running = False
+        self.github_check_done.connect(self._on_github_check_done)
+        self.github_single_check_done.connect(self._on_github_single_check_done)
+        self.github_update_done.connect(self._on_github_update_done)
+        self.github_update_progress.connect(self._on_github_update_progress)
+        self._gh_timer = QTimer(self)
+        self._gh_timer.timeout.connect(self._run_github_update_check)
+
+        # Launcher self-updater from GitHub Releases
+        self._launcher_check_running = False
+        self._launcher_download_running = False
+        self._launcher_release_etag = ""
+        self._launcher_latest_result: LauncherUpdateCheckResult | None = None
+        self.launcher_update_check_done.connect(self._on_launcher_update_check_done)
+        self.launcher_update_download_progress.connect(self._on_launcher_update_download_progress)
+        self.launcher_update_download_done.connect(self._on_launcher_update_download_done)
+        self._launcher_startup_timer = QTimer(self)
+        self._launcher_startup_timer.setSingleShot(True)
+        self._launcher_startup_timer.setInterval(3500)
+        self._launcher_startup_timer.timeout.connect(lambda: self.check_launcher_update(manual=False))
+
+        # Defer background threads & tray show slightly so first paint happens immediately (< 1.5 s)
+        QTimer.singleShot(30, self._start_background_services)
+
+    def _start_background_services(self) -> None:
+        if self._force_quit:
+            return
+        if self.settings.hotkey_enabled:
+            self.hotkey_manager.register(self.settings.global_hotkey)
+        self.process_manager.start_monitoring()
+        if self.settings.is_section_enabled("scheduler"):
+            self.scheduler.start()
+        self._configure_github_timer()
+        if self.settings.check_launcher_updates_on_start:
+            self._launcher_startup_timer.start(3500)
+        if self.settings.github_check_interval_min > 0 and any(t.source_type == "github_releases" for t in self.tools):
+            QTimer.singleShot(8000, self._run_github_update_check)
+        for tool in self.tools:
+            if tool.auto_start_with_launcher:
+                self.process_manager.start_tool(tool)
+
+    # ---- Lazy view factories (P3) ----
+    def _create_profiles_view(self) -> QWidget:
+        from src.ui.profiles_view import ProfilesView
+
+        v = ProfilesView(self.stack)
+        v.profiles_changed.connect(self._on_profiles_changed)
+        v.run_profile_requested.connect(self._on_run_profile)
+        v.set_data(self.profiles, self.tools)
+        return v
+
+    def _create_logs_view(self) -> QWidget:
+        from src.ui.logs_view import LogsView
+
+        v = LogsView(self.stack)
+        v.clear_requested.connect(lambda: self.process_manager.clear_logs())
+        v.set_tools(self.tools)
+        for tid, level, line in self.process_manager.get_all_logs():
+            v.append_log(tid, level, line)
+        return v
+
+    def _create_settings_view(self) -> QWidget:
+        from src.ui.settings_view import SettingsView
+
+        v = SettingsView(self.theme_engine, self.settings, self.stack)
+        v.theme_updated.connect(self.apply_theme)
+        v.settings_changed.connect(self._on_settings_changed)
+        v.language_changed.connect(self._on_language_changed)
+        v.hotkey_changed.connect(self._on_hotkey_changed)
+        v.data_imported.connect(self._on_data_imported)
+        v.quit_for_update_requested.connect(self._quit_app)
+        v.disabled_sections_changed.connect(self._apply_disabled_sections)
+        v.check_launcher_update_requested.connect(lambda: self.check_launcher_update(manual=True))
+        v.install_launcher_update_requested.connect(self._install_found_launcher_update)
+        if self._launcher_check_running:
+            v.set_launcher_update_state("checking", "Проверка обновлений на GitHub...")
+        elif self._launcher_latest_result is not None:
+            res = self._launcher_latest_result
+            if res.update_available:
+                v.set_launcher_update_state(
+                    "available",
+                    f"Доступна новая версия {res.latest_version} (текущая v{APP_VERSION}).",
+                    result=res,
+                )
+            elif res.error:
+                v.set_launcher_update_state("error", f"Ошибка проверки: {res.error}")
+            else:
+                v.set_launcher_update_state(
+                    "up_to_date",
+                    f"Установлена актуальная версия (v{APP_VERSION}).",
+                )
+        return v
+
+    def open_settings_section(self, section_key: str) -> None:
+        self.sidebar.set_active("settings", emit=True)
+        sv = self._views.get("settings")
+        if sv is not None and hasattr(sv, "set_active_section"):
+            sv.set_active_section(section_key)
+
+    def _on_sidebar_section_toggled(self, section_id: str, enabled: bool) -> None:
+        if section_id not in TOGGLEABLE_SECTION_IDS:
+            return
+        cur = set(self.settings.disabled_sections)
+        if enabled:
+            cur.discard(section_id)
+        else:
+            cur.add(section_id)
+        self._apply_disabled_sections([k for k in TOGGLEABLE_SECTION_IDS if k in cur])
+
+    def _on_sidebar_all_sections_toggled(self, enable_all: bool) -> None:
+        self._apply_disabled_sections([] if enable_all else list(TOGGLEABLE_SECTION_IDS))
+
+    def _apply_disabled_sections(self, disabled_ids: list[str]) -> None:
+        valid = set(TOGGLEABLE_SECTION_IDS)
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for item in disabled_ids:
+            sec = str(item or "").strip()
+            if sec in valid and sec not in seen:
+                seen.add(sec)
+                cleaned.append(sec)
+        self.settings.disabled_sections = cleaned
+        self._settings_save_timer.start()
+
+        self.sidebar.set_disabled_sections(cleaned, emit_fallback=True)
+        self.tray_manager.set_disabled_sections(cleaned)
+
+        sv = self._views.get("settings")
+        if sv is not None and hasattr(sv, "sync_disabled_sections"):
+            sv.sync_disabled_sections(cleaned)
+
+        if "scheduler" in cleaned:
+            self.scheduler.stop()
+        elif not self._force_quit:
+            self.scheduler.start()
+
+        if "sys_monitor" in cleaned:
+            mon = self._views.get("sys_monitor")
+            if mon is not None and hasattr(mon, "set_window_active"):
+                mon.set_window_active(False)
+
+    def _create_net_diag_view(self) -> QWidget:
+        from src.ui.net_diag_view import NetworkDiagnosticsView
+
+        return NetworkDiagnosticsView(self.active_theme, self.stack)
+
+    def _create_disk_sweep_view(self) -> QWidget:
+        from src.ui.disk_sweep_view import DiskSweepView
+
+        return DiskSweepView(self.active_theme, parent=self.stack)
+
+    def _create_sys_monitor_view(self) -> QWidget:
+        from src.ui.system_monitor_view import SystemMonitorView
+
+        return SystemMonitorView(self.active_theme, poll_interval_ms=self.settings.poll_interval_ms, parent=self.stack)
+
+    def _create_startup_view(self) -> QWidget:
+        from src.ui.startup_view import StartupView
+
+        return StartupView(self.active_theme, parent=self.stack)
+
+    def _create_software_view(self) -> QWidget:
+        from src.ui.software_view import SoftwareView
+
+        return SoftwareView(self.active_theme, parent=self.stack)
+
+    def _create_disk_health_view(self) -> QWidget:
+        from src.ui.disk_health_view import DiskHealthView
+
+        return DiskHealthView(self.active_theme, parent=self.stack)
+
+    def _create_journal_view(self) -> QWidget:
+        from src.ui.journal_view import JournalView
+
+        v = JournalView(self.active_theme, journal=self.journal, parent=self.stack)
+        v.undo_completed.connect(self._on_journal_undo_completed)
+        return v
+
+    def _create_scheduler_view(self) -> QWidget:
+        from src.ui.scheduler_view import SchedulerView
+
+        return SchedulerView(self.scheduler, self.active_theme, parent=self.stack)
+
+    def _ensure_view(self, key: str) -> QWidget | None:
+        if key in self._views:
+            return self._views[key]
+        factory = self._view_factories.get(key)
+        if factory is None:
+            return None
+        try:
+            widget = factory()
+            self._views[key] = widget
+            self.stack.addWidget(widget)
+            return widget
+        except Exception as exc:
+            _log.error("Failed creating view %s: %s", key, exc, exc_info=True)
+            QMessageBox.warning(self, "Ошибка модуля", f"Не удалось открыть раздел «{key}»:\n{exc}")
+            return None
+
+    # ---- Undo handlers & Scheduler jobs ----
+    def _register_undo_handlers(self) -> None:
+        def _undo_tool_delete(payload: dict) -> tuple[bool, str]:
+            raw = payload.get("tool")
+            if not isinstance(raw, dict):
+                return False, "Некорректные данные карточки."
+            restored = ToolItem.from_dict(raw)
+            if any(t.id == restored.id for t in self.tools):
+                return False, "Инструмент уже существует в списке."
+            self.tools.append(restored)
+            self._save_tools_and_sync()
+            self._rebuild_cards()
+            return True, f"Восстановлена карточка «{restored.name}»."
+
+        def _undo_quarantine_session(payload: dict) -> tuple[bool, str]:
+            from src.disk_sweep.quarantine import QuarantineManager
+            from src.disk_sweep.safety import SafetyGuard
+            from src.disk_sweep.storage import DiskSweepStorage
+
+            sid = str(payload.get("session_id") or "")
+            storage = DiskSweepStorage()
+            qm = QuarantineManager(storage.quarantine_dir, SafetyGuard(storage.base_dir))
+            sess = next((s for s in qm.list_sessions() if s.session_id == sid), None)
+            if sess is None:
+                return False, f"Сессия карантина {sid} не найдена."
+            results = qm.restore_session(sess)
+            ok_cnt = sum(1 for r in results if r.success)
+            return ok_cnt > 0, f"Восстановлено из карантина: {ok_cnt}."
+
+        def _undo_dns(payload: dict) -> tuple[bool, str]:
+            from src.net_doctor.advanced_tools import apply_dns_preset
+
+            adapter = str(payload.get("adapter_name") or "")
+            prev_dns = list(payload.get("prev_dns") or [])
+            return apply_dns_preset(adapter, prev_dns, log_action=False)
+
+        def _undo_startup(payload: dict) -> tuple[bool, str]:
+            from src.startup_manager import StartupItem, set_startup_enabled
+
+            raw = payload.get("item")
+            restore_enabled = bool(payload.get("restore_enabled", True))
+            if not isinstance(raw, dict):
+                return False, "Некорректные данные автозагрузки."
+            it = StartupItem(**raw)
+            return set_startup_enabled(it, restore_enabled, log_action=False)
+
+        def _undo_self_update(payload: dict) -> tuple[bool, str]:
+            from src.self_updater import launch_offline_self_update
+
+            bak_str = str(payload.get("bak_path") or payload.get("backup_path") or "")
+            bak = Path(bak_str) if bak_str else None
+            if bak is None or not bak.exists():
+                return False, "Резервная копия .exe.bak не найдена."
+            ok, msg = launch_offline_self_update(bak, is_rollback=True)
+            if ok:
+                QTimer.singleShot(250, self._quit_app)
+            return ok, msg
+
+        self.journal.register_undo_handler("tool_delete", _undo_tool_delete)
+        self.journal.register_undo_handler("quarantine_session", _undo_quarantine_session)
+        self.journal.register_undo_handler("dns_change", _undo_dns)
+        self.journal.register_undo_handler("startup_toggle", _undo_startup)
+        self.journal.register_undo_handler("self_update_bak", _undo_self_update)
+
+    def _on_journal_undo_completed(self, _entry_id: str, ok: bool, _msg: str) -> None:
+        if not ok:
+            return
+        sv = self._views.get("startup")
+        if sv is not None and hasattr(sv, "reload"):
+            sv.reload()
+
+    def _register_scheduler_jobs(self) -> None:
+        def _job_disk_check(_cancel: threading.Event) -> tuple[bool, str]:
+            import psutil
+
+            low_list: list[str] = []
+            for part in psutil.disk_partitions(all=False):
+                if "cdrom" in (part.opts or "").lower():
+                    continue
+                try:
+                    free_gb = psutil.disk_usage(part.mountpoint).free / (1024**3)
+                    drv = part.device.rstrip("\\")
+                    if free_gb <= self.settings.notify_low_disk_gb:
+                        low_list.append(f"{drv} ({free_gb:.1f} ГБ)")
+                        self.notifications.notify_low_disk(drv, free_gb)
+                except OSError:
+                    continue
+            if low_list:
+                return True, f"Мало места: {', '.join(low_list)}"
+            return True, "Свободное место в норме."
+
+        def _job_net_check(_cancel: threading.Event) -> tuple[bool, str]:
+            from src.net_doctor.advanced_tools import ping_once_ms
+
+            rtt = ping_once_ms("1.1.1.1", timeout_ms=1200)
+            if rtt is None:
+                self.notifications.notify_network_drop("Нет ответа от 1.1.1.1 (возможен обрыв связи).")
+                return False, "Нет ответа от 1.1.1.1"
+            return True, f"Сеть доступна ({rtt:.0f} мс)"
+
+        def _job_temp_cleanup(cancel: threading.Event) -> tuple[bool, str]:
+            from src.disk_sweep.cleaner import CleanerService
+            from src.disk_sweep.locks import LocksInspector
+            from src.disk_sweep.models import CleanupActionMode, RiskLevel
+            from src.disk_sweep.quarantine import QuarantineManager
+            from src.disk_sweep.rules import RulesEngine, create_default_profiles
+            from src.disk_sweep.safety import SafetyGuard
+            from src.disk_sweep.scanner import DiskScanner
+            from src.disk_sweep.storage import DiskSweepStorage
+
+            storage = DiskSweepStorage()
+            safety = SafetyGuard(storage.base_dir, whitelist=storage.load_whitelist())
+            rules = RulesEngine(storage.load_rules())
+            scanner = DiskScanner(safety, rules)
+            prof = create_default_profiles()[0]
+            scan_res = scanner.scan(prof, cancel_event=cancel)
+            safe_items = [f for f in scan_res.findings if f.risk_level == RiskLevel.SAFE]
+            if not safe_items:
+                return True, "Безопасных временных файлов не найдено."
+            qm = QuarantineManager(storage.quarantine_dir, safety)
+            cleaner = CleanerService(safety, LocksInspector(), qm)
+            plan = cleaner.build_dry_run_plan(safe_items)
+            if not plan.actionable_items:
+                return True, "Нет файлов, доступных для карантина."
+            exec_res = cleaner.execute_plan(plan, CleanupActionMode.QUARANTINE, cancel_event=cancel)
+            if exec_res.quarantine_session_id and exec_res.succeeded_count > 0:
+                self.journal.log(
+                    "scheduled_cleanup",
+                    f"Автоочистка в карантин ({exec_res.succeeded_count} ф.)",
+                    f"Освобождено: {exec_res.formatted_freed}",
+                    undo_kind="quarantine_session",
+                    undo_payload={"session_id": exec_res.quarantine_session_id},
+                )
+            return True, f"Очищено: {exec_res.succeeded_count} ({exec_res.formatted_freed})"
+
+        self.scheduler.register_handler("disk_space_check", _job_disk_check)
+        self.scheduler.register_handler("network_health_check", _job_net_check)
+        self.scheduler.register_handler("safe_temp_cleanup", _job_temp_cleanup)
+
+    def _on_scheduler_job_done(self, job_id: str, ok: bool, msg: str) -> None:
+        if job_id == "safe_temp_cleanup" and ok:
+            self.notifications.notify_task_complete("Планировщик", msg)
+
+    # ---- Global error & hotkey handlers ----
+    def notify_uncaught_error(self, context: str, message: str) -> None:
+        self._uncaught_error_sig.emit(context, message)
+
+    def _show_nonfatal_error(self, context: str, message: str) -> None:
+        self.tray_manager.notify(
+            "Ошибка модуля",
+            f"[{context}] {message[:180]}",
+            QSystemTrayIcon.MessageIcon.Warning,
+        )
+
+    def _toggle_window_hotkey(self) -> None:
+        if self.isVisible() and not self.isMinimized() and self.isActiveWindow():
+            self.hide()
+            self.process_manager.set_background_mode(True)
+        else:
+            self.restore_and_activate()
+
+    def _summon_palette_from_tray(self) -> None:
+        self.restore_and_activate()
+        QTimer.singleShot(50, self.open_command_palette)
+
+    def _navigate_from_tray(self, key: str) -> None:
+        self.restore_and_activate()
+        self.sidebar.set_active(key, emit=True)
+
+    def restore_and_activate(self) -> None:
+        self.show()
+        self.process_manager.set_background_mode(False)
+        if self.isMinimized():
+            if self.settings.start_maximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
+        self._sync_maximized_state()
+        self.activateWindow()
+        self.raise_()
+
+    # ---- Command Palette (Feature A) ----
+    def open_command_palette(self) -> None:
+        from src.ui.command_palette import CommandPaletteDialog, PaletteEntry
+
+        entries: list[PaletteEntry] = []
+        # 1. Tools
+        for t in self.tools:
+            running = self.process_manager.get_status(t.id) in (ToolStatus.RUNNING, ToolStatus.STARTING)
+            verb = "Остановить" if running else "Запустить"
+            entries.append(
+                PaletteEntry(
+                    id=f"tool:{t.id}",
+                    title=f"{verb}: {t.name}",
+                    subtitle=Path(t.entry_path).name if t.entry_path else t.category,
+                    category="Инструмент",
+                    keywords=" ".join(t.process_names),
+                    callback=lambda tid=t.id: self._toggle_tool(tid),
+                )
+            )
+        # 2. Navigation / pages
+        nav_targets = [
+            ("all", tr("nav.all")),
+            ("profiles", tr("nav.profiles")),
+            ("sys_monitor", tr("nav.monitor")),
+            ("startup", tr("nav.startup")),
+            ("software", tr("nav.software")),
+            ("disk_health", tr("nav.disk_health")),
+            ("net_diag", tr("nav.net_diag")),
+            ("disk_sweep", tr("nav.disk_sweep")),
+            ("scheduler", tr("nav.scheduler")),
+            ("journal", tr("nav.journal")),
+            ("logs", tr("nav.logs")),
+            ("settings", tr("nav.settings")),
+        ]
+        for key, label in nav_targets:
+            if key != "all" and not self.settings.is_section_enabled(key):
+                continue
+            entries.append(
+                PaletteEntry(
+                    id=f"nav:{key}",
+                    title=f"Открыть: {label}",
+                    subtitle="Раздел",
+                    category="Навигация",
+                    keywords=key,
+                    callback=lambda k=key: self.sidebar.set_active(k, emit=True),
+                )
+            )
+        # 3. Quick actions
+        entries.extend(
+            [
+                PaletteEntry("act:add_file", "Добавить инструмент (файл)...", "", "Действие", "add tool exe", self._add_single_file),
+                PaletteEntry("act:add_custom", "Своя команда / скрипт (с аргументами)...", "", "Действие", "custom command script", self._add_custom_command),
+                PaletteEntry("act:add_gh", "Установить из GitHub...", "", "Действие", "github install release", self._add_from_github),
+                PaletteEntry("act:launcher_upd", "Проверить обновление лаунчера", "", "Действие", "launcher self update github", lambda: self.check_launcher_update(manual=True)),
+                PaletteEntry("act:gh_check", "Проверить обновления GitHub", "", "Действие", "github update check", self._run_github_update_check),
+                PaletteEntry("act:stop_all", "Остановить все инструменты", "", "Действие", "stop all kill", self._stop_all),
+            ]
+        )
+        # 4. Recent files
+        for rp in self.settings.recent_files:
+            entries.append(
+                PaletteEntry(
+                    id=f"recent:{rp}",
+                    title=Path(rp).name,
+                    subtitle=rp,
+                    category="Недавний",
+                    keywords="recent file",
+                    callback=lambda path=rp: open_in_explorer(path),
+                )
+            )
+
+        dlg = CommandPaletteDialog(entries, self)
+        dlg.exec()
+
+    def _remember_recent_file(self, path: str) -> None:
+        if not path:
+            return
+        items = [x for x in self.settings.recent_files if x.lower() != path.lower()]
+        items.insert(0, path)
+        self.settings.recent_files = items[:25]
+        self._settings_save_timer.start()
+
+    # ---- Themes ----
+    def _compute_active_theme(self) -> ThemeConfig:
+        base = self.theme_engine.get_theme(self.settings.active_theme_id)
+        if self.settings.custom_theme:
+            return self.theme_engine.apply_overrides(base, self.settings.custom_theme)
+        return base
+
+    def apply_theme(self, theme: ThemeConfig) -> None:
+        self.active_theme = theme
+        qss = generate_qss(
+            theme,
+            glass_enabled=self.settings.glass_enabled,
+            glass_opacity=self.settings.glass_opacity,
+        )
+        self.set_glass_mode(self.settings.glass_enabled, self.settings.glass_opacity)
+        app = QApplication.instance()
+        if app is not None and qss != self._last_qss:
+            self._last_qss = qss
+            app.setStyleSheet(qss)
+        for card in self._cards.values():
+            card.set_theme(theme, animate=False)
+        if self._add_card is not None:
+            self._add_card.set_theme(theme)
+        for view in self._views.values():
+            if hasattr(view, "set_theme"):
+                view.set_theme(theme)
+
+    # ---- category helpers & CRUD ----
+    def _get_category(self, cat_id: str) -> CategoryItem | None:
+        return next((c for c in self.settings.categories if c.id == cat_id), None)
+
+    def _category_page_header(self, cat_id: str) -> tuple[str, str]:
+        if cat_id == "all":
+            return (tr("page.all.title"), tr("page.all.subtitle"))
+        cat = self._get_category(cat_id)
+        if cat is not None:
+            subtitle = cat.subtitle or f"Инструменты категории «{cat.name}»"
+            return (cat.name, subtitle)
+        return PAGE_TITLES.get(cat_id, (tr("page.all.title"), tr("page.all.subtitle")))
+
+    def _category_badge_label(self, cat_id: str) -> str:
+        default_names = {c.id: c.name for c in default_categories()}
+        cat = self._get_category(cat_id)
+        if cat is not None:
+            if cat.id in default_names and cat.name == default_names[cat.id] and cat.id in CATEGORY_LABELS:
+                return CATEGORY_LABELS[cat.id]
+            return f"{cat.name[:17]}…" if len(cat.name) > 18 else cat.name
+        return CATEGORY_LABELS.get(cat_id, "Прочее")
+
+    def _apply_categories(self, new_categories: list[CategoryItem]) -> None:
+        cleaned = list(new_categories) if new_categories else default_categories()
+        self.settings.categories = cleaned
+        self._settings_save_timer.start()
+
+        valid_ids = {c.id for c in cleaned}
+        fallback_id = "other" if "other" in valid_ids else cleaned[0].id
+        tools_changed = False
+        for t in self.tools:
+            if t.category == "network" and "dpi" in valid_ids:
+                continue
+            if t.category not in valid_ids:
+                t.category = fallback_id
+                tools_changed = True
+        if tools_changed:
+            self._save_tools_and_sync()
+
+        self.sidebar.set_categories(self.settings.categories)
+
+        if self._current_category != "all" and self._current_category not in valid_ids:
+            self.sidebar.set_active("all", emit=True)
+        elif self.stack.currentWidget() is self.grid_page:
+            title, sub = self._category_page_header(self._current_category)
+            self.page_title.setText(title)
+            self.page_subtitle.setText(sub)
+            self._rebuild_cards()
+
+    def _add_category(self) -> None:
+        from src.ui.dialogs import CategoryEditDialog
+
+        dlg = CategoryEditDialog(None, self)
+        if dlg.exec() and dlg.result_category:
+            new_cat = dlg.result_category
+            self._apply_categories([*self.settings.categories, new_cat])
+            self.sidebar.set_active(new_cat.id, emit=True)
+
+    def _edit_category(self, cat_id: str) -> None:
+        from src.ui.dialogs import CategoryEditDialog
+
+        cat = self._get_category(cat_id)
+        if not cat:
+            return
+        dlg = CategoryEditDialog(cat, self)
+        if dlg.exec() and dlg.result_category:
+            updated = [dlg.result_category if c.id == cat_id else c for c in self.settings.categories]
+            self._apply_categories(updated)
+
+    def _move_category(self, cat_id: str, delta: int) -> None:
+        cats = list(self.settings.categories)
+        idx = next((i for i, c in enumerate(cats) if c.id == cat_id), -1)
+        if idx < 0:
+            return
+        target = idx + delta
+        if 0 <= target < len(cats):
+            cats[idx], cats[target] = cats[target], cats[idx]
+            self._apply_categories(cats)
+
+    def _delete_category(self, cat_id: str) -> None:
+        if len(self.settings.categories) <= 1:
+            QMessageBox.information(self, "Удаление категории", "Должна остаться хотя бы одна категория.")
+            return
+        cat = self._get_category(cat_id)
+        if not cat:
+            return
+        remaining = [c for c in self.settings.categories if c.id != cat_id]
+        affected = sum(
+            1 for t in self.tools
+            if t.category == cat_id or (cat_id == "dpi" and t.category == "network")
+        )
+        msg = f"Удалить категорию «{cat.name}» из левого меню?"
+        if affected > 0:
+            fallback_cat = next((c for c in remaining if c.id == "other"), remaining[0])
+            msg += f"\n\nИнструменты ({affected} шт.) будут перемещены в категорию «{fallback_cat.name}»."
+        ans = QMessageBox.question(
+            self,
+            "Удалить категорию",
+            msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self._apply_categories(remaining)
+
+    def _manage_categories(self) -> None:
+        from src.ui.dialogs import ManageCategoriesDialog
+
+        counts: dict[str, int] = {}
+        valid_ids = {c.id for c in self.settings.categories}
+        for t in self.tools:
+            key = "dpi" if (t.category == "network" and "dpi" in valid_ids) else t.category
+            counts[key] = counts.get(key, 0) + 1
+        dlg = ManageCategoriesDialog(self.settings.categories, counts, self)
+        if dlg.exec() and dlg.result_categories:
+            self._apply_categories(dlg.result_categories)
+
+    # ---- navigation & search ----
+    def _on_nav_changed(self, key: str) -> None:
+        self.popover.close_popover(immediate=True)
+        if key in self._view_factories:
+            if not self.settings.is_section_enabled(key):
+                self.sidebar.set_active("all", emit=True)
+                return
+            view = self._ensure_view(key)
+            if view is None:
+                return
+            if key == "profiles" and hasattr(view, "set_data"):
+                view.set_data(self.profiles, self.tools)
+            elif key == "logs" and hasattr(view, "set_tools"):
+                view.set_tools(self.tools)
+            self.stack.setCurrentWidget(view)
+        else:
+            self._current_category = key
+            title, sub = self._category_page_header(key)
+            self.page_title.setText(title)
+            self.page_subtitle.setText(sub)
+            self.stack.setCurrentWidget(self.grid_page)
+            self._rebuild_cards()
+
+    def _on_search_changed(self, text: str) -> None:
+        self._search_text = text.strip().lower()
+        if self.stack.currentWidget() is not self.grid_page:
+            self.sidebar.set_active("all", emit=True)
+        else:
+            self._rebuild_cards()
+
+    # ---- card grid ----
+    def _filtered_tools(self) -> list[ToolItem]:
+        out: list[ToolItem] = []
+        for t in self.tools:
+            if self._current_category == "dpi":
+                if t.category not in ("dpi", "network"):
+                    continue
+            elif self._current_category != "all" and t.category != self._current_category:
+                continue
+            if self._search_text:
+                hay = f"{t.name} {t.entry_path} {' '.join(t.process_names)}".lower()
+                if self._search_text not in hay:
+                    continue
+            out.append(t)
+        return out
+
+    def _rebuild_cards(self) -> None:
+        self.popover.close_popover(immediate=True)
+        while self.cards_flow.count():
+            item = self.cards_flow.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._cards.clear()
+        self._add_card = None
+
+        for tool in self._filtered_tools():
+            card = ToolCard(
+                tool,
+                self.active_theme,
+                self.cards_container,
+                category_label=self._category_badge_label(tool.category),
+            )
+            card.set_status(
+                self.process_manager.get_status(tool.id),
+                self.process_manager.get_detail(tool.id),
+            )
+            card.toggle_requested.connect(self._toggle_tool)
+            card.expand_requested.connect(self._on_expand_card)
+            card.check_update_requested.connect(self._check_single_github_tool)
+            if tool.source_type == "github_releases" and tool.id in self._gh_card_states:
+                st, det = self._gh_card_states[tool.id]
+                card.apply_github_visual_state(st, det)
+            card.show()
+            self._cards[tool.id] = card
+            self.cards_flow.addWidget(card)
+
+        if hasattr(self, "gh_check_all_btn"):
+            self.gh_check_all_btn.setVisible(any(t.source_type == "github_releases" for t in self.tools))
+
+        add_card = AddToolCard(self.active_theme, self.cards_container)
+        add_card.add_clicked.connect(self._show_add_menu)
+        add_card.show()
+        self._add_card = add_card
+        self.cards_flow.addWidget(add_card)
+
+        self.cards_flow.invalidate()
+        self.cards_flow.activate()
+        self.cards_container.adjustSize()
+        self.cards_container.updateGeometry()
+        self._update_running_count()
+
+    def _update_running_count(self) -> None:
+        count = sum(
+            1 for t in self.tools
+            if self.process_manager.get_status(t.id) == ToolStatus.RUNNING
+        )
+        self.sidebar.set_running_count(count)
+
+    def _get_tool(self, tool_id: str) -> ToolItem | None:
+        return next((t for t in self.tools if t.id == tool_id), None)
+
+    def _save_tools_and_sync(self) -> None:
+        save_tools(self.tools)
+        self.process_manager.set_tools(self.tools)
+        pv = self._views.get("profiles")
+        if pv is not None and hasattr(pv, "set_data"):
+            pv.set_data(self.profiles, self.tools)
+        lv = self._views.get("logs")
+        if lv is not None and hasattr(lv, "set_tools"):
+            lv.set_tools(self.tools)
+
+    # ---- adding tools ----
+    def _show_add_menu(self) -> None:
+        sender = self.sender()
+        menu = QMenu(self)
+        act_file = menu.addAction(tr("add.file"))
+        act_custom = menu.addAction(tr("add.custom"))
+        act_apps = menu.addAction(tr("add.apps"))
+        act_folder = menu.addAction(tr("add.folder"))
+        act_github = menu.addAction("Установить из GitHub (по ссылке)...")
+        act_file.triggered.connect(self._add_single_file)
+        act_custom.triggered.connect(self._add_custom_command)
+        act_apps.triggered.connect(self._add_from_installed)
+        act_folder.triggered.connect(self._add_folder)
+        act_github.triggered.connect(self._add_from_github)
+        if isinstance(sender, QWidget):
+            menu.exec(sender.mapToGlobal(sender.rect().center()))
+        else:
+            menu.exec(self.cursor().pos())
+
+    def _add_custom_command(self) -> None:
+        from src.ui.dialogs import EditToolDialog
+
+        cat = self._current_category if self._current_category != "all" else "other"
+        draft = ToolItem(name="Моя команда", category=cat, entry_path="cmd.exe", arguments="/c echo Hello")
+        dlg = EditToolDialog(draft, is_new=True, parent=self, categories=self.settings.categories)
+        if dlg.exec() and dlg.result_tool:
+            self.tools.append(dlg.result_tool)
+            self._remember_recent_file(dlg.result_tool.entry_path)
+            self.journal.log("tool_add", f"Добавлена команда: {dlg.result_tool.name}", dlg.result_tool.entry_path)
+            self._save_tools_and_sync()
+            self._rebuild_cards()
+
+    def _add_from_installed(self) -> None:
+        from src.ui.dialogs import EditToolDialog, PickInstalledAppDialog, make_tool_from_single_file
+
+        dlg = PickInstalledAppDialog(self)
+        if not dlg.exec() or not dlg.selected_paths:
+            return
+        if len(dlg.selected_paths) == 1:
+            draft = make_tool_from_single_file(dlg.selected_paths[0])
+            if self._current_category != "all" and (
+                draft.category == "other" or self._current_category not in ("dpi", "apps", "games", "other")
+            ):
+                draft.category = self._current_category
+            edit_dlg = EditToolDialog(draft, is_new=True, parent=self, categories=self.settings.categories)
+            if edit_dlg.exec() and edit_dlg.result_tool:
+                self.tools.append(edit_dlg.result_tool)
+                self._remember_recent_file(edit_dlg.result_tool.entry_path)
+                self._save_tools_and_sync()
+                self._rebuild_cards()
+        else:
+            for p in dlg.selected_paths:
+                draft = make_tool_from_single_file(p)
+                if self._current_category != "all" and (
+                    draft.category == "other" or self._current_category not in ("dpi", "apps", "games", "other")
+                ):
+                    draft.category = self._current_category
+                self.tools.append(draft)
+                self._remember_recent_file(draft.entry_path)
+            self._save_tools_and_sync()
+            self._rebuild_cards()
+
+    def _add_single_file(self) -> None:
+        from src.ui.dialogs import EditToolDialog, make_tool_from_single_file
+
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Выберите файл инструмента",
+            "",
+            "Программы, ярлыки и скрипты (*.exe *.lnk *.url *.bat *.cmd);;Все файлы (*.*)",
+            options=QFileDialog.Option.DontResolveSymlinks,
+        )
+        if not path:
+            return
+        self._remember_recent_file(path)
+        draft = make_tool_from_single_file(path)
+        if self._current_category != "all" and (
+            draft.category == "other" or self._current_category not in ("dpi", "apps", "games", "other")
+        ):
+            draft.category = self._current_category
+        dlg = EditToolDialog(draft, is_new=True, parent=self, categories=self.settings.categories)
+        if dlg.exec() and dlg.result_tool:
+            self.tools.append(dlg.result_tool)
+            self._save_tools_and_sync()
+            self._rebuild_cards()
+
+    def _add_folder(self) -> None:
+        from src.ui.dialogs import AddFolderToolDialog, scan_folder_helper
+
+        folder = QFileDialog.getExistingDirectory(self, "Выберите папку с инструментом")
+        if not folder:
+            return
+        scan = scan_folder_helper(folder)
+        if not scan.all_candidates:
+            QMessageBox.information(
+                self,
+                "Сканер папок",
+                "В выбранной папке не найдено файлов .exe, .lnk, .url, .bat или .cmd (установщики и деинсталляторы исключаются).",
+            )
+            return
+        dlg = AddFolderToolDialog(scan, self, categories=self.settings.categories)
+        if dlg.exec() and dlg.result_tool:
+            self.tools.append(dlg.result_tool)
+            self._remember_recent_file(dlg.result_tool.entry_path)
+            self._save_tools_and_sync()
+            self._rebuild_cards()
+
+    def _add_from_github(self) -> None:
+        from src.ui.dialogs import AddFolderToolDialog, scan_folder_helper
+        from src.ui.github_dialogs import GitHubInstallDialog
+
+        gh_dlg = GitHubInstallDialog(github_token=self.settings.github_token, parent=self)
+        if not gh_dlg.exec() or not gh_dlg.install_dir:
+            return
+        scan = scan_folder_helper(gh_dlg.install_dir)
+        if not scan.all_candidates:
+            QMessageBox.information(
+                self,
+                "Установка из GitHub",
+                f"Архив распакован в:\n{gh_dlg.install_dir}\n\nНо исполняемые файлы (.exe/.bat/.cmd) не найдены.",
+            )
+            return
+        dlg = AddFolderToolDialog(scan, self, categories=self.settings.categories)
+        if dlg.exec() and dlg.result_tool:
+            tool = dlg.result_tool
+            meta = gh_dlg.github_meta
+            tool.id = str(meta.get("id") or tool.id)
+            tool.source_type = "github_releases"
+            tool.repo_url = str(meta.get("repo_url") or "")
+            tool.channel = str(meta.get("channel") or "stable")
+            tool.installed_version = str(meta.get("installed_version") or "")
+            tool.latest_available_version = ""
+            tool.asset_name = str(meta.get("asset_name") or "")
+            tool.auto_update = bool(meta.get("auto_update", False))
+            tool.preserve_paths = list(meta.get("preserve_paths") or [])
+            tool.etag = str(meta.get("etag") or "")
+            tool.install_root = str(meta.get("install_root") or "")
+            self.tools.append(tool)
+            self.journal.log("github_install", f"Установлен с GitHub: {tool.name}", f"{tool.repo_url} ({tool.installed_version})")
+            self._save_tools_and_sync()
+            self._rebuild_cards()
+
+    # ---- tool actions & popover ----
+    def _on_expand_card(self, tool_id: str) -> None:
+        from src.github_updater import has_rollback_backup
+
+        if self.popover.isVisible() and self.popover.current_tool_id() == tool_id:
+            self.popover.close_popover()
+            return
+        tool = self._get_tool(tool_id)
+        card = self._cards.get(tool_id)
+        if not tool or not card:
+            return
+        for tid, c in self._cards.items():
+            c.set_expanded(tid == tool_id)
+        self.popover.show_for_card(
+            tool,
+            self.process_manager.get_status(tool_id),
+            card.footer,
+            process_count=self.process_manager.get_process_count(tool_id),
+            has_rollback=has_rollback_backup(tool),
+        )
+
+    def _on_popover_closed(self, tool_id: str) -> None:
+        card = self._cards.get(tool_id)
+        if card:
+            card.set_expanded(False)
+
+    def _toggle_tool(self, tool_id: str) -> None:
+        tool = self._get_tool(tool_id)
+        if not tool:
+            return
+        status = self.process_manager.get_status(tool_id)
+        if status in (ToolStatus.RUNNING, ToolStatus.STARTING):
+            self.process_manager.stop_tool(tool)
+        else:
+            self.process_manager.start_tool(tool)
+
+    def _restart_tool(self, tool_id: str) -> None:
+        tool = self._get_tool(tool_id)
+        if tool:
+            self.process_manager.restart_tool(tool)
+
+    def _open_location(self, tool_id: str) -> None:
+        tool = self._get_tool(tool_id)
+        if tool and not open_in_explorer(tool.entry_path):
+            QMessageBox.warning(self, "Расположение файла", f"Не удалось открыть:\n{tool.entry_path}")
+
+    def _change_tool_script(self, tool_id: str, new_path: str) -> None:
+        tool = self._get_tool(tool_id)
+        if not tool:
+            return
+        tool.entry_path = new_path
+        if new_path not in tool.available_scripts:
+            tool.available_scripts.append(new_path)
+        self._save_tools_and_sync()
+        card = self._cards.get(tool_id)
+        if card:
+            card.update_tool(tool, category_label=self._category_badge_label(tool.category))
+
+    def _manage_tool_scripts(self, tool_id: str) -> None:
+        from src.ui.dialogs import ManageScriptsDialog
+
+        tool = self._get_tool(tool_id)
+        if not tool:
+            return
+        dlg = ManageScriptsDialog(tool, self)
+        if dlg.exec() and dlg.result_scripts is not None:
+            tool.available_scripts = dlg.result_scripts
+            self._save_tools_and_sync()
+            card = self._cards.get(tool_id)
+            if card:
+                card.update_tool(tool, category_label=self._category_badge_label(tool.category))
+
+    def _open_tool_processes(self, tool_id: str) -> None:
+        from src.ui.dialogs import ToolProcessesDialog
+
+        tool = self._get_tool(tool_id)
+        if not tool:
+            return
+        dlg = ToolProcessesDialog(tool, self.process_manager, self)
+        dlg.exec()
+
+    def _open_tool_logs(self, tool_id: str) -> None:
+        from src.ui.dialogs import ToolLogDialog
+
+        tool = self._get_tool(tool_id)
+        if not tool:
+            return
+        lines = self.process_manager.get_tool_logs(tool_id)
+        dlg = ToolLogDialog(tool, lines, self._launch_tool_console, self)
+        dlg.exec()
+
+    def _launch_tool_console(self, tool_id: str) -> None:
+        tool = self._get_tool(tool_id)
+        if tool:
+            self.process_manager.start_tool(tool, force_console=True)
+
+    def _set_tool_autostart(self, tool_id: str, enabled: bool) -> None:
+        tool = self._get_tool(tool_id)
+        if not tool:
+            return
+        tool.auto_start_with_launcher = enabled
+        save_tools(self.tools)
+
+    def _set_tool_stop_mode(self, tool_id: str, mode: str) -> None:
+        tool = self._get_tool(tool_id)
+        if not tool:
+            return
+        tool.stop_mode = mode
+        save_tools(self.tools)
+
+    # ---- GitHub updates (kept per user request; strictly non-blocking background) ----
+    def _configure_github_timer(self) -> None:
+        minutes = int(self.settings.github_check_interval_min or 0)
+        if minutes <= 0:
+            self._gh_timer.stop()
+        else:
+            self._gh_timer.start(max(60_000, minutes * 60_000))
+
+    def _run_github_update_check(self, manual: bool = False) -> None:
+        if self._gh_check_running:
+            return
+        gh_tools = [t for t in self.tools if t.source_type == "github_releases" and t.repo_url]
+        if not gh_tools:
+            return
+        self._gh_check_running = True
+        token = self.settings.github_token
+        if hasattr(self, "gh_check_all_btn"):
+            self.gh_check_all_btn.setEnabled(False)
+            self.gh_check_all_btn.setText("⟳ Проверка GitHub…")
+        for t in gh_tools:
+            self._gh_card_states[t.id] = ("checking", "")
+            card = self._cards.get(t.id)
+            if card:
+                card.apply_github_visual_state("checking")
+
+        def _worker() -> None:
+            from src.github_client import GitHubClient
+            from src.github_updater import check_tool_update
+
+            results: list[tuple[str, bool, str, object, str]] = []
+            client = GitHubClient(token=token)
+            try:
+                for t in gh_tools:
+                    try:
+                        if manual:
+                            t.etag = ""
+                        has_upd, rel, ver = check_tool_update(t, client)
+                        results.append((t.id, has_upd, ver, rel, ""))
+                    except Exception as exc:
+                        results.append((t.id, False, "", None, str(exc)))
+            finally:
+                self.github_check_done.emit(results)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _check_single_github_tool(self, tool_id: str) -> None:
+        tool = self._get_tool(tool_id)
+        if not tool or tool.source_type != "github_releases":
+            return
+        if not tool.repo_url:
+            self._gh_card_states[tool_id] = ("error", "Не указан URL репозитория")
+            card = self._cards.get(tool_id)
+            if card:
+                card.apply_github_visual_state("error", "Не указан URL репозитория")
+            QMessageBox.information(self, "Проверка обновлений", "У карточки не указана ссылка на репозиторий GitHub.")
+            return
+        self._gh_card_states[tool_id] = ("checking", "")
+        card = self._cards.get(tool_id)
+        if card:
+            card.set_checking_update(True)
+        token = self.settings.github_token
+
+        def _worker() -> None:
+            from src.github_client import GitHubClient
+            from src.github_updater import check_tool_update
+
+            client = GitHubClient(token=token)
+            try:
+                tool.etag = ""
+                has_upd, rel, ver = check_tool_update(tool, client)
+                self.github_single_check_done.emit(tool.id, has_upd, ver, rel, "")
+            except Exception as exc:
+                self.github_single_check_done.emit(tool.id, False, "", None, str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_github_single_check_done(self, tool_id: str, has_upd: bool, ver: str, rel: object, err: str) -> None:
+        card = self._cards.get(tool_id)
+        tool = self._get_tool(tool_id)
+        save_tools(self.tools)
+        if not tool:
+            return
+        if err:
+            self._gh_card_states[tool_id] = ("error", err)
+            if card:
+                card.update_tool(tool, category_label=self._category_badge_label(tool.category))
+                card.apply_github_visual_state("error", err)
+            QMessageBox.warning(self, f"Проверка обновлений: {tool.name}", err)
+            return
+        if has_upd and rel is not None:
+            self._gh_card_states[tool_id] = ("update_available", ver)
+            if card:
+                card.update_tool(tool, category_label=self._category_badge_label(tool.category))
+                card.apply_github_visual_state("update_available", ver)
+            ans = QMessageBox.question(
+                self,
+                f"Доступно обновление: {tool.name}",
+                f"Установлена: {tool.installed_version or '—'}\nДоступна: {ver}\n\nОбновить сейчас?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                from src.github_client import pick_best_windows_asset
+
+                asset = pick_best_windows_asset(rel)
+                if asset is not None:
+                    self._start_github_update_worker(tool, rel, asset)
+                else:
+                    QMessageBox.warning(self, "Обновление", "В релизе нет доступных файлов для скачивания.")
+        else:
+            self._gh_card_states[tool_id] = ("up_to_date", tool.installed_version or "")
+            if card:
+                card.update_tool(tool, category_label=self._category_badge_label(tool.category))
+                card.apply_github_visual_state("up_to_date", tool.installed_version or "")
+            QMessageBox.information(
+                self,
+                f"Проверка обновлений: {tool.name}",
+                f"Установлена актуальная версия ({tool.installed_version or '—'}).",
+            )
+
+    def _on_github_check_done(self, results: list) -> None:
+        self._gh_check_running = False
+        save_tools(self.tools)
+        updates_count = 0
+        errors_count = 0
+        for row in results:
+            if len(row) >= 5:
+                tid, has_upd, ver, rel, err = row
+            else:
+                tid, has_upd, ver, rel = row
+                err = ""
+            tool = self._get_tool(tid)
+            if not tool:
+                continue
+            card = self._cards.get(tid)
+            if err:
+                errors_count += 1
+                self._gh_card_states[tid] = ("error", err)
+                if card:
+                    card.update_tool(tool, category_label=self._category_badge_label(tool.category))
+                    card.apply_github_visual_state("error", err)
+            elif has_upd:
+                updates_count += 1
+                self._gh_card_states[tid] = ("update_available", ver)
+                if card:
+                    card.update_tool(tool, category_label=self._category_badge_label(tool.category))
+                    card.apply_github_visual_state("update_available", ver)
+                if tool.auto_update and rel is not None:
+                    from src.github_client import pick_best_windows_asset
+
+                    asset = pick_best_windows_asset(rel)
+                    if asset is not None:
+                        self._start_github_update_worker(tool, rel, asset)
+                elif ver:
+                    self.tray_manager.notify("Unified Tool Launcher", f"Доступно обновление для «{tool.name}»: {ver}")
+            else:
+                self._gh_card_states[tid] = ("up_to_date", tool.installed_version or "")
+                if card:
+                    card.update_tool(tool, category_label=self._category_badge_label(tool.category))
+                    card.apply_github_visual_state("up_to_date", tool.installed_version or "")
+
+        if hasattr(self, "gh_check_all_btn"):
+            if updates_count > 0:
+                self.gh_check_all_btn.setText(f"⬆ Обновлений: {updates_count}")
+            elif errors_count > 0:
+                self.gh_check_all_btn.setText(f"⚠ Ошибок Git: {errors_count}")
+            else:
+                self.gh_check_all_btn.setText("✓ GitHub актуален")
+            self.gh_check_all_btn.setEnabled(True)
+            QTimer.singleShot(
+                4500,
+                lambda: self.gh_check_all_btn.setText("↻ Проверить GitHub")
+                if not self._gh_check_running and hasattr(self, "gh_check_all_btn")
+                else None,
+            )
+
+    def _on_github_update_progress(self, tool_id: str, percent: int, stage: str) -> None:
+        text = stage.strip() if stage and "%" not in stage and "…" in stage else f"{max(0, min(100, int(percent)))}%"
+        self._gh_card_states[tool_id] = ("updating", text)
+        card = self._cards.get(tool_id)
+        if card:
+            card.set_updating_progress(True, text)
+
+    def _start_github_update_worker(self, tool: ToolItem, rel, asset) -> None:
+        token = self.settings.github_token
+        self._gh_card_states[tool.id] = ("updating", "0%")
+        card = self._cards.get(tool.id)
+        if card:
+            card.set_updating_progress(True, "0%")
+
+        def _worker() -> None:
+            from src.github_client import GitHubClient
+            from src.github_updater import update_github_tool
+
+            def _prog(done: int, total: int, msg: str) -> None:
+                pct = int((done * 100) / total) if total > 0 else 0
+                self.github_update_progress.emit(tool.id, pct, msg)
+
+            client = GitHubClient(token=token)
+            ok, msg = update_github_tool(
+                tool, rel, asset, client, process_manager=self.process_manager, progress_cb=_prog
+            )
+            self.github_update_done.emit(tool.id, ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_github_update_done(self, tool_id: str, ok: bool, msg: str) -> None:
+        tool = self._get_tool(tool_id)
+        self._save_tools_and_sync()
+        if tool:
+            card = self._cards.get(tool_id)
+            if ok:
+                self._gh_card_states[tool_id] = ("up_to_date", tool.installed_version or "")
+                if card:
+                    card.update_tool(tool, category_label=self._category_badge_label(tool.category))
+                    card.apply_github_visual_state("up_to_date", tool.installed_version or "")
+                self.notifications.notify_task_complete(tool.name, msg)
+                self.journal.log("github_update", f"Обновлён: {tool.name}", msg)
+            else:
+                self._gh_card_states[tool_id] = ("error", msg)
+                if card:
+                    card.update_tool(tool, category_label=self._category_badge_label(tool.category))
+                    card.apply_github_visual_state("error", msg)
+                QMessageBox.warning(self, f"Обновление: {tool.name}", msg)
+
+    def _update_github_tool(self, tool_id: str) -> None:
+        tool = self._get_tool(tool_id)
+        if not tool or tool.source_type != "github_releases":
+            return
+        token = self.settings.github_token
+
+        def _worker() -> None:
+            from src.github_client import GitHubClient, parse_github_repo_url, pick_best_windows_asset
+            from src.github_updater import update_github_tool
+
+            client = GitHubClient(token=token)
+            try:
+                owner, repo = parse_github_repo_url(tool.repo_url)
+                rels, etag, _ = client.fetch_releases(owner, repo)
+                if etag:
+                    tool.etag = etag
+                eligible = [r for r in (rels or []) if tool.channel == "prerelease" or not r.prerelease] or (rels or [])
+                if not eligible:
+                    self.github_update_done.emit(tool.id, False, "Подходящих релизов не найдено.")
+                    return
+                latest = eligible[0]
+                asset = pick_best_windows_asset(latest)
+                if asset is None:
+                    self.github_update_done.emit(tool.id, False, "В релизе нет доступных файлов для скачивания.")
+                    return
+                ok, msg = update_github_tool(tool, latest, asset, client, process_manager=self.process_manager)
+                self.github_update_done.emit(tool.id, ok, msg)
+            except Exception as exc:
+                self.github_update_done.emit(tool.id, False, str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _switch_github_version(self, tool_id: str) -> None:
+        from src.ui.github_dialogs import GitHubVersionSwitchDialog
+
+        tool = self._get_tool(tool_id)
+        if not tool or tool.source_type != "github_releases":
+            return
+        dlg = GitHubVersionSwitchDialog(
+            tool,
+            github_token=self.settings.github_token,
+            process_manager=self.process_manager,
+            parent=self,
+        )
+        if dlg.exec():
+            self._save_tools_and_sync()
+            self._rebuild_cards()
+
+    def _rollback_github_tool(self, tool_id: str) -> None:
+        from src.github_updater import rollback_github_tool
+
+        tool = self._get_tool(tool_id)
+        if not tool or tool.source_type != "github_releases":
+            return
+        ans = QMessageBox.question(
+            self,
+            "Откат версии",
+            f"Откатить «{tool.name}» к предыдущей сохранённой версии?\nСвязанные процессы будут остановлены.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        ok, _ver, msg = rollback_github_tool(tool, process_manager=self.process_manager)
+        if ok:
+            self._save_tools_and_sync()
+            self._rebuild_cards()
+            self.journal.log("github_rollback", f"Откат версии: {tool.name}", msg)
+            QMessageBox.information(self, "Откат версии", msg)
+        else:
+            QMessageBox.warning(self, "Откат версии", msg)
+
+    def _set_tool_auto_update(self, tool_id: str, enabled: bool) -> None:
+        tool = self._get_tool(tool_id)
+        if not tool:
+            return
+        tool.auto_update = enabled
+        save_tools(self.tools)
+
+    def _edit_tool(self, tool_id: str) -> None:
+        from src.ui.dialogs import EditToolDialog
+
+        tool = self._get_tool(tool_id)
+        if not tool:
+            return
+        dlg = EditToolDialog(tool, is_new=False, parent=self, categories=self.settings.categories)
+        if dlg.exec() and dlg.result_tool:
+            idx = self.tools.index(tool)
+            self.tools[idx] = dlg.result_tool
+            self._save_tools_and_sync()
+            self._rebuild_cards()
+
+    def _delete_tool(self, tool_id: str) -> None:
+        tool = self._get_tool(tool_id)
+        if not tool:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Удалить из списка",
+            f"Удалить карточку «{tool.name}» из лаунчера?\nФайлы на диске НЕ будут удалены.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            snapshot = tool.to_dict()
+            self.tools = [t for t in self.tools if t.id != tool_id]
+            self.journal.log(
+                "tool_delete",
+                f"Удалена карточка: {tool.name}",
+                tool.entry_path,
+                undo_kind="tool_delete",
+                undo_payload={"tool": snapshot},
+            )
+            self._save_tools_and_sync()
+            self._rebuild_cards()
+
+    # ---- signals from ProcessManager / Views ----
+    def _on_status_changed(self, tool_id: str, status_val: str, detail: str) -> None:
+        status = ToolStatus(status_val)
+        card = self._cards.get(tool_id)
+        if card:
+            card.set_status(status, detail)
+        if self.popover.isVisible() and self.popover.current_tool_id() == tool_id:
+            self.popover.update_status(
+                tool_id,
+                status,
+                process_count=self.process_manager.get_process_count(tool_id),
+            )
+        self._update_running_count()
+
+    def _on_log_emitted(self, tool_id: str, level: str, line: str) -> None:
+        lv = self._views.get("logs")
+        if lv is not None and hasattr(lv, "append_log"):
+            lv.append_log(tool_id, level, line)
+
+    def _on_profiles_changed(self, profiles: list[ProfileItem]) -> None:
+        self.profiles = profiles
+        save_profiles(self.profiles)
+        self.tray_manager.set_profiles(self.profiles)
+
+    def _on_run_profile(self, profile_id: str) -> None:
+        prof = next((p for p in self.profiles if p.id == profile_id), None)
+        if not prof:
+            return
+        self.process_manager.run_profile(prof, {t.id: t for t in self.tools})
+
+    def _on_profile_finished(self, _profile_id: str, _ok: bool, message: str) -> None:
+        self.notifications.notify_task_complete("Unified Tool Launcher", message)
+
+    def _on_settings_changed(self, settings: AppSettings) -> None:
+        prev_glass = (self.settings.glass_enabled, self.settings.glass_opacity)
+        self.settings = settings
+        self._settings_save_timer.start()
+        self.process_manager.set_poll_interval(settings.poll_interval_ms)
+        mon = self._views.get("sys_monitor")
+        if mon is not None and hasattr(mon, "set_poll_interval"):
+            mon.set_poll_interval(settings.poll_interval_ms)
+        self._configure_github_timer()
+        if (settings.glass_enabled, settings.glass_opacity) != prev_glass:
+            self.apply_theme(self.active_theme)
+
+    def _dismiss_data_banner(self) -> None:
+        self._data_banner_dismissed = True
+        self.data_banner.hide()
+
+    def _refresh_data_dir_ui(self) -> None:
+        info = get_data_dir_info()
+        mode = str(info["mode"])
+        if info["portable_exists"] and mode == "portable":
+            self.data_dir_btn.setText("📁 data\\")
+            self.data_dir_btn.setToolTip(f"Портативный режим: {info['current_dir']}")
+            self.data_banner.hide()
+        elif mode == "custom":
+            self.data_dir_btn.setText("📁 Своя data")
+            self.data_dir_btn.setToolTip(f"Пользовательская папка данных: {info['current_dir']}")
+            self.data_banner.hide()
+        elif mode == "env":
+            self.data_dir_btn.setText("📁 data\\")
+            self.data_dir_btn.setToolTip(f"Папка данных (UTL_DATA_DIR): {info['current_dir']}")
+            self.data_banner.hide()
+        else:
+            self.data_dir_btn.setText("⚠ Нет data\\")
+            self.data_dir_btn.setToolTip(
+                f"Рядом с лаунчером нет папки data\\. Сейчас используется: {info['current_dir']}"
+            )
+            self.data_banner_lbl.setText(
+                f"⚠ Рядом с лаунчером не найдена папка data\\ — сейчас данные хранятся в {info['current_dir']}."
+            )
+            self.btn_banner_create_data.setEnabled(bool(info["portable_writable"]))
+            if not self._data_banner_dismissed:
+                self.data_banner.show()
+
+    def _open_data_dir_dialog(self) -> None:
+        from src.ui.data_dir_dialog import DataDirDialog
+
+        dlg = DataDirDialog(self)
+        dlg.exec()
+        self._refresh_data_dir_ui()
+        if dlg.data_dir_changed:
+            self._on_data_imported()
+
+    def _quick_create_portable_data(self) -> None:
+        info = get_data_dir_info()
+        ok, msg, _portable = create_portable_data_dir(migrate_from=info["current_dir"])
+        if ok:
+            self._refresh_data_dir_ui()
+            self._on_data_imported()
+            QMessageBox.information(self, "Папка data\\", msg)
+        else:
+            QMessageBox.warning(self, "Папка data\\", msg)
+
+    def _quick_pick_custom_data(self) -> None:
+        info = get_data_dir_info()
+        cur_dir: Path = info["current_dir"]
+        folder = QFileDialog.getExistingDirectory(self, "Выберите папку для хранения данных лаунчера", str(cur_dir))
+        if not folder:
+            return
+        dest = Path(folder)
+        ok, msg = set_custom_data_dir(dest)
+        if not ok:
+            QMessageBox.warning(self, "Папка данных", msg)
+            return
+        copied = copy_user_data(cur_dir, dest)
+        self._refresh_data_dir_ui()
+        self._on_data_imported()
+        extra = f"\nПеренесено файлов конфигурации: {copied}." if copied > 0 else ""
+        QMessageBox.information(self, "Папка данных", f"{msg}{extra}")
+
+    def _relaunch_as_admin(self) -> None:
+        if is_admin():
+            QMessageBox.information(self, "Права администратора", "Лаунчер уже запущен от имени администратора.")
+            return
+        ok, msg = relaunch_as_admin()
+        if ok:
+            self._quit_app()
+        else:
+            QMessageBox.warning(self, "Перезапуск от имени администратора", msg)
+
+    def _dismiss_launcher_update_banner(self) -> None:
+        self._launcher_update_banner_dismissed = True
+        self.launcher_update_banner.hide()
+
+    def _on_header_launcher_update_clicked(self) -> None:
+        res = self._launcher_latest_result
+        if (
+            res is not None
+            and res.update_available
+            and not self._launcher_check_running
+            and not self._launcher_download_running
+        ):
+            self._prompt_install_launcher_update(res)
+            return
+        self.check_launcher_update(manual=True)
+
+    def _install_found_launcher_update(self) -> None:
+        res = self._launcher_latest_result
+        if res is not None and res.update_available:
+            self._prompt_install_launcher_update(res)
+        else:
+            self.check_launcher_update(manual=True)
+
+    def check_launcher_update(self, manual: bool = False) -> None:
+        if self._force_quit or self._launcher_check_running or self._launcher_download_running:
+            return
+        self._launcher_check_running = True
+        self.launcher_update_btn.setEnabled(False)
+        self.launcher_update_btn.setText("⟳ Проверка…")
+        sv = self._views.get("settings")
+        if sv is not None and hasattr(sv, "set_launcher_update_state"):
+            sv.set_launcher_update_state("checking", "Проверка обновлений на GitHub...")
+
+        token = self.settings.github_token
+        etag = "" if manual else self._launcher_release_etag
+
+        def _worker() -> None:
+            from src.github_client import GitHubClient
+
+            client = GitHubClient(token=token)
+            res = check_launcher_github_update(client, current_version=APP_VERSION, etag=etag)
+            self.launcher_update_check_done.emit(res, manual)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_launcher_update_check_done(self, res: object, manual: bool) -> None:
+        self._launcher_check_running = False
+        if self._force_quit:
+            return
+        assert isinstance(res, LauncherUpdateCheckResult)
+        if res.etag:
+            self._launcher_release_etag = res.etag
+        if res.not_modified and self._launcher_latest_result is not None:
+            res = self._launcher_latest_result
+        else:
+            self._launcher_latest_result = res
+
+        sv = self._views.get("settings")
+        self.launcher_update_btn.setEnabled(True)
+
+        if res.error:
+            _log.warning("Launcher update check failed: %s", res.error)
+            self.launcher_update_btn.setObjectName("")
+            self.launcher_update_btn.style().unpolish(self.launcher_update_btn)
+            self.launcher_update_btn.style().polish(self.launcher_update_btn)
+            self.launcher_update_btn.setText(tr("header.check_launcher_update"))
+            if sv is not None and hasattr(sv, "set_launcher_update_state"):
+                sv.set_launcher_update_state("error", f"Ошибка проверки обновлений: {res.error}")
+            if manual:
+                QMessageBox.warning(self, "Проверка обновлений", f"Не удалось проверить обновления на GitHub:\n{res.error}")
+            return
+
+        if res.update_available:
+            self.launcher_update_btn.setObjectName("AccentBtn")
+            self.launcher_update_btn.style().unpolish(self.launcher_update_btn)
+            self.launcher_update_btn.style().polish(self.launcher_update_btn)
+            self.launcher_update_btn.setText(f"⬆ {res.latest_version}")
+            self.launcher_update_banner_lbl.setText(
+                f"⬆ Доступна новая версия Unified Tool Launcher {res.latest_version} (текущая v{APP_VERSION})."
+            )
+            if not self._launcher_update_banner_dismissed:
+                self.launcher_update_banner.show()
+            if sv is not None and hasattr(sv, "set_launcher_update_state"):
+                sv.set_launcher_update_state(
+                    "available",
+                    f"Доступна новая версия {res.latest_version} (текущая v{APP_VERSION}).",
+                    result=res,
+                )
+            if manual:
+                self._prompt_install_launcher_update(res)
+            else:
+                self.tray_manager.notify(
+                    "Unified Tool Launcher",
+                    f"Доступна новая версия: {res.latest_version} (сейчас v{APP_VERSION}).",
+                )
+            return
+
+        # Up to date
+        self.launcher_update_banner.hide()
+        self.launcher_update_btn.setObjectName("")
+        self.launcher_update_btn.style().unpolish(self.launcher_update_btn)
+        self.launcher_update_btn.style().polish(self.launcher_update_btn)
+        self.launcher_update_btn.setText(f"✓ v{APP_VERSION}")
+        QTimer.singleShot(
+            4500,
+            lambda: self.launcher_update_btn.setText(tr("header.check_launcher_update"))
+            if not self._launcher_check_running
+            and not self._launcher_download_running
+            and not (self._launcher_latest_result and self._launcher_latest_result.update_available)
+            else None,
+        )
+        if sv is not None and hasattr(sv, "set_launcher_update_state"):
+            sv.set_launcher_update_state("up_to_date", f"Установлена актуальная версия (v{APP_VERSION}).")
+        if manual:
+            QMessageBox.information(
+                self,
+                "Обновление лаунчера",
+                f"У вас установлена актуальная версия Unified Tool Launcher (v{APP_VERSION}).",
+            )
+
+    def _prompt_install_launcher_update(self, res: LauncherUpdateCheckResult) -> None:
+        rel = res.release
+        html_url = str(getattr(rel, "html_url", "") or f"{LAUNCHER_GITHUB_REPO_URL}/releases")
+        asset = res.exe_asset
+        size_line = ""
+        if asset is not None and getattr(asset, "size", 0) > 0:
+            size_line = f"\nРазмер файла: {asset.size / (1024 * 1024):.1f} МБ"
+        body = str(getattr(rel, "body", "") or "").strip()
+        notes_part = ""
+        if body:
+            snippet = "\n".join(body.splitlines()[:8]).strip()
+            if len(snippet) > 450:
+                snippet = snippet[:447] + "…"
+            notes_part = f"\n\nИзменения:\n{snippet}"
+
+        can_auto_install = is_frozen() and asset is not None
+        box = QMessageBox(self)
+        box.setWindowTitle("Доступно обновление лаунчера")
+        box.setIcon(QMessageBox.Icon.Information)
+        text = (
+            f"Доступна новая версия Unified Tool Launcher: {res.latest_version}\n"
+            f"Текущая версия: v{APP_VERSION}{size_line}{notes_part}"
+        )
+        if not is_frozen():
+            text += "\n\nАвтоматическая подмена .exe доступна только в собранной версии (сейчас запуск из исходников)."
+        elif asset is None:
+            text += "\n\nВ релизе не найден файл UnifiedToolLauncher.exe."
+        box.setText(text)
+
+        btn_install = box.addButton("Скачать и обновить", QMessageBox.ButtonRole.AcceptRole) if can_auto_install else None
+        btn_open = box.addButton("Открыть на GitHub", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Позже", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if btn_install is not None and clicked is btn_install:
+            self._start_launcher_update_download(res)
+        elif clicked is btn_open:
+            webbrowser.open(html_url)
+
+    def _start_launcher_update_download(self, res: LauncherUpdateCheckResult) -> None:
+        if self._launcher_download_running or res.release is None or res.exe_asset is None:
+            return
+        self._launcher_download_running = True
+        self.launcher_update_btn.setEnabled(False)
+        self.launcher_update_btn.setText("⬇ 0%")
+        sv = self._views.get("settings")
+        if sv is not None and hasattr(sv, "set_launcher_update_state"):
+            sv.set_launcher_update_state(
+                "downloading",
+                f"Загрузка {res.latest_version}...",
+                result=res,
+                progress=0,
+            )
+
+        token = self.settings.github_token
+
+        def _worker() -> None:
+            from src.github_client import GitHubClient
+
+            def _prog(done: int, total: int, _msg: str) -> None:
+                pct = int((done * 100) / total) if total > 0 else 0
+                self.launcher_update_download_progress.emit(pct, f"Загрузка {res.latest_version}: {pct}%")
+
+            client = GitHubClient(token=token)
+            ok, exe_path, info, err = download_launcher_github_update(
+                res.release,
+                res.exe_asset,
+                client,
+                expected_sha256=res.expected_sha256,
+                progress_cb=_prog,
+            )
+            self.launcher_update_download_done.emit(ok, exe_path, info, err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_launcher_update_download_progress(self, pct: int, msg: str) -> None:
+        if self._force_quit:
+            return
+        pct_clamped = max(0, min(100, int(pct)))
+        self.launcher_update_btn.setText(f"⬇ {pct_clamped}%")
+        sv = self._views.get("settings")
+        if sv is not None and hasattr(sv, "set_launcher_update_state"):
+            sv.set_launcher_update_state("downloading", msg, result=self._launcher_latest_result, progress=pct_clamped)
+
+    def _on_launcher_update_download_done(self, ok: bool, exe_path: object, info: object, err: str) -> None:
+        self._launcher_download_running = False
+        if self._force_quit:
+            return
+        self.launcher_update_btn.setEnabled(True)
+        res = self._launcher_latest_result
+        sv = self._views.get("settings")
+        if not ok or exe_path is None:
+            label = f"⬆ {res.latest_version}" if (res and res.update_available) else tr("header.check_launcher_update")
+            self.launcher_update_btn.setText(label)
+            if sv is not None and hasattr(sv, "set_launcher_update_state"):
+                sv.set_launcher_update_state("error", f"Ошибка загрузки обновления: {err}", result=res)
+            QMessageBox.warning(self, "Обновление лаунчера", f"Не удалось скачать обновление:\n{err}")
+            return
+
+        sha = getattr(info, "sha256", "") if info is not None else ""
+        ver_str = res.latest_version if res else ""
+        self.launcher_update_btn.setText(f"⬆ {ver_str}" if ver_str else tr("header.check_launcher_update"))
+        if sv is not None and hasattr(sv, "set_launcher_update_state"):
+            sv.set_launcher_update_state(
+                "available",
+                f"Файл {Path(exe_path).name} загружен и проверен (SHA-256).",
+                result=res,
+            )
+        ans = QMessageBox.question(
+            self,
+            "Установка обновления",
+            f"Обновление {ver_str} загружено и проверено.\n"
+            f"SHA-256: {sha}\n\n"
+            "Заменить текущий .exe и перезапустить лаунчер?\nПредыдущая версия сохранится как .exe.bak.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        launched, msg = launch_offline_self_update(exe_path, is_rollback=False)
+        if launched:
+            QMessageBox.information(self, "Обновление лаунчера", msg)
+            self._quit_app()
+        else:
+            QMessageBox.warning(self, "Обновление лаунчера", msg)
+
+    def _on_data_imported(self) -> None:
+        self.settings = load_settings()
+        self.tools = load_tools()
+        self.profiles = load_profiles()
+        self.theme_engine.reload()
+        base = self.theme_engine.get_theme(self.settings.active_theme_id)
+        self.active_theme = (
+            self.theme_engine.apply_overrides(base, self.settings.custom_theme)
+            if self.settings.custom_theme
+            else base
+        )
+        set_language(self.settings.language)
+        self.sidebar.set_categories(self.settings.categories)
+        self.sidebar.set_disabled_sections(self.settings.disabled_sections, emit_fallback=True)
+        self.sidebar.retranslate()
+        self.tray_manager.set_disabled_sections(self.settings.disabled_sections)
+        self.tray_manager.set_profiles(self.profiles)
+        sv = self._views.get("settings")
+        if sv is not None and hasattr(sv, "sync_disabled_sections"):
+            sv.sync_disabled_sections(self.settings.disabled_sections)
+        if self.settings.is_section_enabled("scheduler"):
+            self.scheduler.start()
+        else:
+            self.scheduler.stop()
+        pv = self._views.get("profiles")
+        if pv is not None and hasattr(pv, "set_data"):
+            pv.set_data(self.profiles, self.tools)
+        self.apply_theme(self.active_theme)
+        self._rebuild_cards()
+        self._configure_github_timer()
+
+    def _on_language_changed(self, lang: str) -> None:
+        set_language(lang)
+        self.sidebar.retranslate()
+        self.palette_btn.setText(tr("header.command_palette"))
+        if not self._launcher_check_running and not self._launcher_download_running and not (
+            self._launcher_latest_result and self._launcher_latest_result.update_available
+        ):
+            self.launcher_update_btn.setText(tr("header.check_launcher_update"))
+        sv = self._views.get("settings")
+        if sv is not None and hasattr(sv, "retranslate"):
+            sv.retranslate()
+        if self.stack.currentWidget() is self.grid_page:
+            title, sub = self._category_page_header(self._current_category)
+            self.page_title.setText(title)
+            self.page_subtitle.setText(sub)
+
+    def _on_hotkey_changed(self, enabled: bool, spec: str) -> None:
+        if enabled:
+            ok, msg = self.hotkey_manager.register(spec)
+            if not ok:
+                QMessageBox.warning(self, "Горячая клавиша", msg)
+        else:
+            self.hotkey_manager.unregister()
+
+    # ---- tray & close behavior ----
+    def _restore_from_tray(self) -> None:
+        self.restore_and_activate()
+
+    def _stop_all(self) -> None:
+        self.process_manager.stop_all_tools(self.tools)
+
+    def _cleanup_all_services(self) -> None:
+        self._gh_timer.stop()
+        self._launcher_startup_timer.stop()
+        self.scheduler.stop()
+        self.hotkey_manager.unregister()
+        if self._settings_save_timer.isActive():
+            self._settings_save_timer.stop()
+            save_settings(self.settings)
+        for view in self._views.values():
+            if hasattr(view, "cleanup"):
+                try:
+                    view.cleanup()
+                except Exception:
+                    pass
+        self.process_manager.stop_monitoring()
+        self.tray_manager.hide()
+
+    def _stop_all_and_exit(self) -> None:
+        self._force_quit = True
+        self._cleanup_all_services()
+        app = QApplication.instance()
+
+        def _done() -> None:
+            if app is not None:
+                QMetaObject.invokeMethod(app, "quit", Qt.ConnectionType.QueuedConnection)
+
+        self.process_manager.stop_all_tools(self.tools, on_done=_done)
+
+    def _quit_app(self) -> None:
+        self._force_quit = True
+        self._cleanup_all_services()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            minimized = bool(self.isMinimized())
+            self.process_manager.set_background_mode(minimized or not self.isVisible())
+            mon = self._views.get("sys_monitor")
+            if mon is not None and hasattr(mon, "set_window_active"):
+                mon.set_window_active(not minimized and self.isVisible())
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._force_quit:
+            self._cleanup_all_services()
+            super().closeEvent(event)
+            return
+
+        if self.settings.minimize_to_tray_on_close and self.tray_manager.tray.isVisible():
+            event.ignore()
+            self.popover.close_popover(immediate=True)
+            self.hide()
+            self.process_manager.set_background_mode(True)
+            self.tray_manager.notify("Unified Tool Launcher", "Лаунчер свёрнут в системный трей.")
+            return
+
+        has_running = any(
+            self.process_manager.get_status(t.id) in (ToolStatus.RUNNING, ToolStatus.STARTING)
+            for t in self.tools
+        )
+        if event.spontaneous() and not has_running:
+            self._quit_app()
+            event.accept()
+            return
+
+        event.ignore()
+        from src.ui.dialogs import CloseChoiceDialog
+
+        tray_ok = self.tray_manager.tray.isVisible()
+        dlg = CloseChoiceDialog(tray_available=tray_ok, parent=self)
+        dlg.exec()
+        if dlg.choice == "quit_only":
+            self._quit_app()
+        elif dlg.choice == "stop_all_and_quit":
+            self._stop_all_and_exit()
+        elif dlg.choice == "tray":
+            self.popover.close_popover(immediate=True)
+            self.hide()
+            self.process_manager.set_background_mode(True)
+            self.tray_manager.notify("Unified Tool Launcher", "Лаунчер свёрнут в системный трей.")
+
+    def _apply_native_taskbar_icon(self) -> None:
+        hwnd = int(self.winId())
+        allow_activate_message(hwnd)
+        self._win_icon_applied = set_window_taskbar_icon(
+            hwnd, get_resource_path("assets/app.ico")
+        )
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.process_manager.set_background_mode(False)
+        if not self._win_icon_applied:
+            self._apply_native_taskbar_icon()
+            QTimer.singleShot(0, self._apply_native_taskbar_icon)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "popover") and self.popover.isVisible():
+            self.popover.close_popover()

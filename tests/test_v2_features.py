@@ -1,0 +1,672 @@
+"""Unit & smoke tests for Unified Tool Launcher v2.0 features (A-N, P1-P12)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import QApplication
+
+from src.action_journal import ActionJournal
+from src.hotkey_manager import parse_hotkey
+from src.i18n import build_problem_report_zip, set_language, tr
+from src.logger import init_logging, shutdown_logging
+from src.models import AppSettings, ToolItem
+from src.safety_center import export_data_zip, import_data_zip
+from src.scheduler import TaskScheduler
+from src.self_updater import inspect_update_binary
+from src.storage import atomic_write_json, read_json_safe
+from src.task_runner import run_subprocess_safe
+from src.theme_engine import BUILTIN_THEMES
+from src.ui.command_palette import CommandPaletteDialog, PaletteEntry, fuzzy_score
+
+
+class TestV2CoreAndStability(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_storage_bak_recovery_and_corrupt_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "settings.json"
+            atomic_write_json(p, {"version": 1})
+            atomic_write_json(p, {"version": 2})
+            self.assertTrue(p.with_name("settings.json.bak").exists())
+
+            # Corrupt primary -> should recover from .bak
+            p.write_text("{broken json", encoding="utf-8")
+            recovered = read_json_safe(p, {"default": True}, repair_on_corrupt=True)
+            self.assertEqual(recovered, {"version": 1})
+
+            # Corrupt both -> should recreate default
+            p.write_text("{broken1", encoding="utf-8")
+            p.with_name("settings.json.bak").write_text("{broken2", encoding="utf-8")
+            recreated = read_json_safe(p, {"default": True}, repair_on_corrupt=True)
+            self.assertEqual(recreated, {"default": True})
+
+    def test_action_journal_append_and_undo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            j = ActionJournal(Path(tmp) / "actions.jsonl")
+            state = {"restored": None}
+            j.register_undo_handler("test_undo", lambda payload: (state.__setitem__("restored", payload["val"]) or True, "OK"))
+            entry = j.log("edit", "Change X", "details", undo_kind="test_undo", undo_payload={"val": 42})
+            loaded = j.load_entries()
+            self.assertEqual(len(loaded), 1)
+            self.assertTrue(j.can_undo(loaded[0]))
+            ok, msg = j.undo(entry.id)
+            self.assertTrue(ok, msg)
+            self.assertEqual(state["restored"], 42)
+            # Cannot undo twice
+            ok2, _ = j.undo(entry.id)
+            self.assertFalse(ok2)
+
+    def test_subprocess_timeout_and_cancel(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows only")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run_subprocess_safe([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.6)
+
+        ev = threading.Event()
+        timer = threading.Timer(0.25, ev.set)
+        timer.start()
+        try:
+            with self.assertRaises(InterruptedError):
+                run_subprocess_safe([sys.executable, "-c", "import time; time.sleep(10)"], timeout=5.0, cancel_event=ev)
+        finally:
+            timer.cancel()
+
+    def test_command_palette_fuzzy_and_hotkey_parser(self) -> None:
+        self.assertGreater(fuzzy_score("мон", "Открыть: Мониторинг системы"), 0)
+        self.assertGreater(fuzzy_score("mon", "Open: System Monitor"), 0)
+        self.assertEqual(fuzzy_score("zzzz", "Диагностика сети"), 0)
+        self.assertIsNotNone(parse_hotkey("Ctrl+Alt+Space"))
+        self.assertIsNone(parse_hotkey("invalid-key"))
+
+        dlg = CommandPaletteDialog(
+            [PaletteEntry("1", "Test Tool", "sub", "Инструмент", "kw", lambda: None)]
+        )
+        self.assertEqual(dlg.results.count(), 1)
+        dlg.deleteLater()
+
+    def test_i18n_and_problem_report(self) -> None:
+        set_language("en")
+        self.assertEqual(tr("nav.monitor"), "System Monitor")
+        set_language("ru")
+        self.assertEqual(tr("nav.monitor"), "Мониторинг")
+        with tempfile.TemporaryDirectory() as tmp:
+            zp = build_problem_report_zip(Path(tmp))
+            self.assertTrue(zp.exists())
+            with zipfile.ZipFile(zp, "r") as zf:
+                self.assertIn("system_info.json", zf.namelist())
+
+    def test_safety_center_export_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d1 = Path(tmp) / "data1"
+            d2 = Path(tmp) / "data2"
+            d1.mkdir()
+            d2.mkdir()
+            atomic_write_json(d1 / "settings.json", AppSettings(language="en").to_dict())
+            out_zip = Path(tmp) / "backup.zip"
+            ok, msg, cnt = export_data_zip(out_zip, data_dir=d1)
+            self.assertTrue(ok, msg)
+            self.assertGreaterEqual(cnt, 1)
+            ok2, msg2 = import_data_zip(out_zip, data_dir=d2)
+            self.assertTrue(ok2, msg2)
+            self.assertTrue((d2 / "settings.json").exists())
+
+    def test_self_updater_binary_inspection(self) -> None:
+        info = inspect_update_binary(sys.executable)
+        self.assertTrue(info.pe_valid)
+        self.assertEqual(len(info.sha256), 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "bad.exe"
+            fake.write_bytes(b"NOT_PE")
+            self.assertFalse(inspect_update_binary(fake).pe_valid)
+
+    def test_scheduler_prevents_overlap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sched = TaskScheduler(Path(tmp) / "sched.json")
+            started = threading.Event()
+            release = threading.Event()
+
+            def _slow(_ev: threading.Event) -> tuple[bool, str]:
+                started.set()
+                release.wait(timeout=3.0)
+                return True, "done"
+
+            sched.register_handler("disk_space_check", _slow)
+            self.assertTrue(sched.run_job_now("disk_space_check"))
+            self.assertTrue(started.wait(timeout=1.0))
+            # Second concurrent run must be rejected
+            self.assertFalse(sched.run_job_now("disk_space_check"))
+            self.assertFalse(sched.run_job_now("network_health_check"))
+            release.set()
+            time.sleep(0.2)
+            self.assertFalse(sched.is_job_running("disk_space_check"))
+            sched.stop()
+
+    def test_tool_arguments_roundtrip(self) -> None:
+        t = ToolItem(name="Cmd", entry_path="cmd.exe", arguments="/c echo hi")
+        loaded = ToolItem.from_dict(t.to_dict())
+        self.assertEqual(loaded.arguments, "/c echo hi")
+
+    def test_logger_and_new_views_smoke(self) -> None:
+        from src.ui.disk_health_view import DiskHealthView
+        from src.ui.journal_view import JournalView
+        from src.ui.scheduler_view import SchedulerView
+        from src.ui.software_view import SoftwareView
+        from src.ui.startup_view import StartupView
+        from src.ui.system_monitor_view import SystemMonitorView
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = init_logging("DEBUG", Path(tmp))
+            log.error("smoke error")
+            shutdown_logging()
+            err_log = Path(tmp) / "errors.log"
+            self.assertTrue(err_log.exists())
+            init_logging("INFO")
+
+            theme = BUILTIN_THEMES[0]
+            sched = TaskScheduler(Path(tmp) / "sched.json")
+            views = [
+                JournalView(theme),
+                SystemMonitorView(theme),
+                StartupView(theme),
+                SoftwareView(theme),
+                DiskHealthView(theme),
+                SchedulerView(sched, theme),
+            ]
+            for v in views:
+                self.assertIsNotNone(v)
+                if hasattr(v, "cleanup"):
+                    v.cleanup()
+                v.deleteLater()
+            sched.stop()
+
+    def test_qss_styles_qtableview_and_inputs(self) -> None:
+        from src.theme_engine import generate_qss
+
+        qss = generate_qss(BUILTIN_THEMES[0])
+        self.assertIn("QTableView", qss)
+        self.assertIn("QTableView::item", qss)
+        self.assertIn("QTabBar QToolButton", qss)
+        self.assertIn("QMessageBox", qss)
+        self.assertIn("min-width: 108px;", qss)
+        self.assertIn("padding: 6px 30px 6px 10px;", qss)
+
+    def test_sys_monitor_preserves_selected_pid(self) -> None:
+        from PyQt6.QtCore import QItemSelectionModel
+
+        from src.ui.system_monitor_view import SystemMonitorView
+
+        QApplication.instance() or QApplication([])
+        theme = BUILTIN_THEMES[0]
+        view = SystemMonitorView(theme)
+        sample_a = [
+            {"pid": 101, "name": "alpha.exe", "cpu": 2.0, "ram_mb": 50.0, "user": "me", "exe": "C:\\alpha.exe"},
+            {"pid": 202, "name": "beta.exe", "cpu": 1.0, "ram_mb": 40.0, "user": "me", "exe": "C:\\beta.exe"},
+        ]
+        sample_b = [
+            {"pid": 303, "name": "gamma.exe", "cpu": 9.0, "ram_mb": 80.0, "user": "me", "exe": "C:\\gamma.exe"},
+            {"pid": 202, "name": "beta.exe", "cpu": 5.0, "ram_mb": 42.0, "user": "me", "exe": "C:\\beta.exe"},
+            {"pid": 101, "name": "alpha.exe", "cpu": 0.5, "ram_mb": 50.0, "user": "me", "exe": "C:\\alpha.exe"},
+        ]
+        view._on_sample_ready(None, sample_a)
+        idx = view.model.index(1, 0)
+        view.table.selectionModel().select(
+            idx,
+            QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        view.table.setCurrentIndex(idx)
+        self.assertEqual(view._selected_pid, 202)
+        view._on_sample_ready(None, sample_b)
+        self.assertEqual(view._selected_pid, 202)
+        sel_proc = view._selected_process()
+        self.assertIsNotNone(sel_proc)
+        self.assertEqual(sel_proc["pid"], 202)
+        view.cleanup()
+        view.deleteLater()
+
+    def test_scheduler_view_live_running_state(self) -> None:
+        from src.ui.scheduler_view import SchedulerView
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sched = TaskScheduler(Path(tmp) / "sched.json")
+            started = threading.Event()
+            release = threading.Event()
+
+            def _slow(ev: threading.Event) -> tuple[bool, str]:
+                started.set()
+                while not release.is_set() and not ev.is_set():
+                    time.sleep(0.02)
+                return True, "ok"
+
+            app = QApplication.instance() or QApplication([])
+            sched.register_handler("disk_space_check", _slow)
+            view = SchedulerView(sched, BUILTIN_THEMES[0])
+            self.assertTrue(sched.run_job_now("disk_space_check"))
+            self.assertTrue(started.wait(timeout=1.0))
+            app.processEvents()
+            _chk, _spin, status_lbl, btn_run, btn_cancel = view._rows["disk_space_check"]
+            self.assertIn("выполняется", status_lbl.text())
+            self.assertFalse(btn_run.isEnabled())
+            self.assertTrue(btn_cancel.isEnabled())
+            release.set()
+            deadline = time.monotonic() + 2.0
+            while sched.is_job_running("disk_space_check") and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+            self.assertTrue(btn_run.isEnabled())
+            self.assertFalse(btn_cancel.isEnabled())
+            view.deleteLater()
+            sched.stop()
+
+    def test_all_new_views_buttons_and_fields_layout(self) -> None:
+        from PyQt6.QtGui import QFontMetrics
+        from PyQt6.QtWidgets import QComboBox, QPushButton, QSpinBox
+
+        from src.theme_engine import generate_qss
+        from src.ui.disk_health_view import DiskHealthView
+        from src.ui.disk_sweep_view import DiskSweepView
+        from src.ui.journal_view import JournalView
+        from src.ui.net_advanced_widget import NetAdvancedToolsWidget
+        from src.ui.scheduler_view import SchedulerView
+        from src.ui.settings_view import SettingsView
+        from src.ui.software_view import SoftwareView
+        from src.ui.startup_view import StartupView
+        from src.ui.system_monitor_view import SystemMonitorView
+        from src.disk_sweep.storage import DiskSweepStorage
+        from src.models import AppSettings
+        from src.theme_engine import ThemeEngine
+
+        app = QApplication.instance() or QApplication([])
+        theme = BUILTIN_THEMES[0]
+        app.setStyleSheet(generate_qss(theme))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sched = TaskScheduler(Path(tmp) / "sched.json")
+            te = ThemeEngine(Path(tmp) / "themes")
+            ds_view = DiskSweepView(theme, storage=DiskSweepStorage(Path(tmp) / "ds"))
+            views = {
+                "sys_monitor": SystemMonitorView(theme),
+                "startup": StartupView(theme),
+                "software": SoftwareView(theme),
+                "disk_health": DiskHealthView(theme),
+                "disk_sweep": ds_view,
+                "net_adv": NetAdvancedToolsWidget(theme),
+                "scheduler": SchedulerView(sched, theme),
+                "journal": JournalView(theme),
+                "settings": SettingsView(te, AppSettings()),
+            }
+            for name, v in views.items():
+                v.resize(980, 720)
+                v.show()
+                app.processEvents()
+                if name == "disk_sweep":
+                    # On scan tab 0, top panel is visible and can be toggled
+                    v.tabs.setCurrentIndex(0)
+                    app.processEvents()
+                    self.assertTrue(v.ctrl_card.isVisible())
+                    v.btn_toggle_ctrl.click()
+                    app.processEvents()
+                    self.assertFalse(v.ctrl_card.isVisible())
+                    v.btn_toggle_ctrl.click()
+                    app.processEvents()
+                    self.assertTrue(v.ctrl_card.isVisible())
+                    # On Quarantine and History tabs, top panel auto-hides so tables get generous vertical space
+                    v.tabs.setCurrentIndex(3)  # Карантин
+                    app.processEvents()
+                    self.assertFalse(v.ctrl_card.isVisible())
+                    self.assertGreaterEqual(v.sessions_table.height(), 110)
+                    self.assertGreaterEqual(v.entries_table.height(), 160)
+                    v.tabs.setCurrentIndex(4)  # История операций
+                    app.processEvents()
+                    self.assertGreaterEqual(v.history_table.height(), 360)
+                for btn in v.findChildren(QPushButton):
+                    if not btn.isVisible() or btn.objectName() in ("ThemePresetDeleteBtn",):
+                        continue
+                    has_action = btn.receivers(btn.clicked) > 0 or btn.menu() is not None
+                    self.assertTrue(has_action, f"{name}: button '{btn.text()}' has no handler")
+                    txt = btn.text().strip()
+                    if txt:
+                        fm = QFontMetrics(btn.font())
+                        self.assertGreaterEqual(
+                            btn.width(),
+                            fm.horizontalAdvance(txt),
+                            f"{name}: button '{txt}' width {btn.width()} < text {fm.horizontalAdvance(txt)}",
+                        )
+                for sp in v.findChildren(QSpinBox):
+                    if not sp.isVisible():
+                        continue
+                    fm = QFontMetrics(sp.font())
+                    sample = sp.specialValueText() if (sp.value() == sp.minimum() and sp.specialValueText()) else f"{sp.value()}{sp.suffix()}"
+                    self.assertGreaterEqual(
+                        sp.width(),
+                        fm.horizontalAdvance(sample) + 26,
+                        f"{name}: QSpinBox '{sample}' width {sp.width()} too narrow",
+                    )
+                for cb in v.findChildren(QComboBox):
+                    if not cb.isVisible():
+                        continue
+                    txt = cb.currentText()
+                    if txt:
+                        fm = QFontMetrics(cb.font())
+                        self.assertGreaterEqual(
+                            cb.width(),
+                            min(200, fm.horizontalAdvance(txt)) + 26,
+                            f"{name}: QComboBox '{txt}' width {cb.width()} too narrow",
+                        )
+                if hasattr(v, "cleanup"):
+                    v.cleanup()
+                v.close()
+                v.deleteLater()
+            sched.stop()
+
+    def test_clean_child_env_strips_pyi_leakage(self) -> None:
+        from src.win_utils import clean_child_env
+
+        fake_env = {
+            "PATH": r"C:\Windows\System32",
+            "SYSTEMROOT": r"C:\Windows",
+            "_PYI_APPLICATION_HOME_DIR": r"C:\Temp\_MEI1234",
+            "_PYI_ARCHIVE_FILE": r"C:\launcher\UnifiedToolLauncher.exe",
+            "_PYI_PARENT_PROCESS_LEVEL": "1",
+            "_MEIPASS2": r"C:\Temp\_MEI1234",
+            "QT_PLUGIN_PATH": r"C:\Temp\_MEI1234\PyQt6\Qt6\plugins",
+        }
+        cleaned = clean_child_env(fake_env)
+        self.assertEqual(cleaned.get("PATH"), r"C:\Windows\System32")
+        self.assertEqual(cleaned.get("SYSTEMROOT"), r"C:\Windows")
+        for bad in (
+            "_PYI_APPLICATION_HOME_DIR",
+            "_PYI_ARCHIVE_FILE",
+            "_PYI_PARENT_PROCESS_LEVEL",
+            "_MEIPASS2",
+            "QT_PLUGIN_PATH",
+        ):
+            self.assertNotIn(bad, cleaned)
+
+    def test_data_dir_portable_custom_and_dialog(self) -> None:
+        from unittest.mock import patch
+
+        import src.paths as paths_mod
+        from src.ui.data_dir_dialog import DataDirDialog
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as app_tmp, tempfile.TemporaryDirectory() as custom_tmp, tempfile.TemporaryDirectory() as appdata_tmp:
+            app_dir = Path(app_tmp)
+            custom_dir = Path(custom_tmp) / "my_utl_data"
+            appdata_dir = Path(appdata_tmp)
+            orig_cache = paths_mod._CACHED_DATA_DIR
+            orig_flag = paths_mod._PORTABLE_EXISTED_AT_STARTUP
+            try:
+                paths_mod._CACHED_DATA_DIR = None
+                paths_mod._PORTABLE_EXISTED_AT_STARTUP = None
+                with (
+                    patch.object(paths_mod, "get_app_dir", return_value=app_dir),
+                    patch.object(paths_mod, "is_frozen", return_value=True),
+                    patch.dict(os.environ, {"UTL_DATA_DIR": "", "APPDATA": str(appdata_dir)}, clear=False),
+                ):
+                    info0 = paths_mod.get_data_dir_info()
+                    self.assertFalse(info0["portable_exists"])
+                    self.assertEqual(info0["mode"], "appdata")
+
+                    # Create portable data\ explicitly
+                    ok, _msg, portable = paths_mod.create_portable_data_dir(migrate_from=info0["current_dir"])
+                    self.assertTrue(ok)
+                    self.assertTrue(portable.is_dir())
+                    info1 = paths_mod.get_data_dir_info()
+                    self.assertTrue(info1["portable_exists"])
+                    self.assertEqual(info1["mode"], "portable")
+
+                    # Switch to custom path
+                    ok_c, _msg_c = paths_mod.set_custom_data_dir(custom_dir)
+                    self.assertTrue(ok_c)
+                    info2 = paths_mod.get_data_dir_info()
+                    self.assertEqual(info2["mode"], "custom")
+                    self.assertEqual(info2["current_dir"], custom_dir.resolve())
+
+                    # Smoke-open DataDirDialog
+                    dlg = DataDirDialog()
+                    dlg.show()
+                    app.processEvents()
+                    self.assertTrue(dlg.btn_reset_custom.isEnabled())
+                    dlg.close()
+                    dlg.deleteLater()
+
+                    # Clear custom pointer
+                    paths_mod.set_custom_data_dir(None)
+            finally:
+                paths_mod._CACHED_DATA_DIR = orig_cache
+                paths_mod._PORTABLE_EXISTED_AT_STARTUP = orig_flag
+
+    def test_management_sections_toggle_settings_sidebar_and_runtime(self) -> None:
+        from PyQt6.QtGui import QFontMetrics
+        from PyQt6.QtWidgets import QComboBox, QPushButton, QSpinBox
+
+        from src.models import TOGGLEABLE_SECTION_IDS
+        from src.theme_engine import ThemeEngine, generate_qss
+        from src.ui.settings_view import SETTINGS_SECTIONS, SettingsView
+        from src.ui.sidebar import Sidebar
+
+        # 1. Backward compatibility & sanitization in AppSettings
+        legacy = AppSettings.from_dict({"active_theme_id": "soft_dark"})
+        self.assertEqual(legacy.disabled_sections, [])
+        self.assertTrue(legacy.check_launcher_updates_on_start)
+
+        sanitized = AppSettings.from_dict(
+            {
+                "disabled_sections": ["logs", "settings", "unknown_xyz", "logs", "sys_monitor"],
+                "check_launcher_updates_on_start": False,
+            }
+        )
+        self.assertEqual(sanitized.disabled_sections, ["logs", "sys_monitor"])
+        self.assertTrue(sanitized.is_section_enabled("settings"))
+        self.assertFalse(sanitized.is_section_enabled("logs"))
+        self.assertFalse(sanitized.check_launcher_updates_on_start)
+
+        app = QApplication.instance() or QApplication([])
+        theme = BUILTIN_THEMES[0]
+        app.setStyleSheet(generate_qss(theme))
+
+        # 2. Sidebar visibility & fallback
+        sb = Sidebar(disabled_sections=["sys_monitor", "logs"])
+        self.assertTrue(sb._section_buttons["sys_monitor"].isHidden())
+        self.assertTrue(sb._section_buttons["logs"].isHidden())
+        self.assertFalse(sb._section_buttons["settings"].isHidden())
+        self.assertFalse(sb._section_buttons["profiles"].isHidden())
+        sb.set_active("profiles", emit=False)
+        sb.set_disabled_sections(["profiles", "sys_monitor", "logs"])
+        self.assertEqual(sb.current_key(), "all")
+        self.assertTrue(sb._section_buttons["profiles"].isHidden())
+        sb.set_disabled_sections([])
+        self.assertFalse(sb._section_buttons["profiles"].isHidden())
+        sb.deleteLater()
+
+        # 3. SettingsView 5-section tabs, switch sync, and layout check across every tab
+        with tempfile.TemporaryDirectory() as tmp:
+            te = ThemeEngine(Path(tmp) / "themes")
+            sv = SettingsView(te, AppSettings(disabled_sections=["journal"]))
+            sv.resize(980, 720)
+            sv.show()
+            app.processEvents()
+
+            emitted: list[list[str]] = []
+            sv.disabled_sections_changed.connect(lambda lst: emitted.append(list(lst)))
+
+            self.assertEqual(list(sv.section_buttons.keys()), [k for k, _ in SETTINGS_SECTIONS])
+            for sec_key, _lbl in SETTINGS_SECTIONS:
+                sv.set_active_section(sec_key)
+                app.processEvents()
+                self.assertEqual(sv.current_section(), sec_key)
+
+                for btn in sv.findChildren(QPushButton):
+                    if not btn.isVisible() or btn.objectName() in ("ThemePresetDeleteBtn",):
+                        continue
+                    has_action = btn.receivers(btn.clicked) > 0 or btn.menu() is not None
+                    self.assertTrue(has_action, f"settings[{sec_key}]: button '{btn.text()}' has no handler")
+                    txt = btn.text().strip()
+                    if txt:
+                        fm = QFontMetrics(btn.font())
+                        self.assertGreaterEqual(
+                            btn.width(),
+                            fm.horizontalAdvance(txt),
+                            f"settings[{sec_key}]: button '{txt}' width {btn.width()} < text {fm.horizontalAdvance(txt)}",
+                        )
+                for sp in sv.findChildren(QSpinBox):
+                    if not sp.isVisible():
+                        continue
+                    fm = QFontMetrics(sp.font())
+                    sample = (
+                        sp.specialValueText()
+                        if (sp.value() == sp.minimum() and sp.specialValueText())
+                        else f"{sp.value()}{sp.suffix()}"
+                    )
+                    self.assertGreaterEqual(
+                        sp.width(),
+                        fm.horizontalAdvance(sample) + 26,
+                        f"settings[{sec_key}]: QSpinBox '{sample}' width {sp.width()} too narrow",
+                    )
+                for cb in sv.findChildren(QComboBox):
+                    if not cb.isVisible():
+                        continue
+                    txt = cb.currentText()
+                    if txt:
+                        fm = QFontMetrics(cb.font())
+                        self.assertGreaterEqual(
+                            cb.width(),
+                            min(200, fm.horizontalAdvance(txt)) + 26,
+                            f"settings[{sec_key}]: QComboBox '{txt}' width {cb.width()} too narrow",
+                        )
+
+            # Toggling switches emits disabled_sections_changed
+            sv.set_active_section("sections")
+            app.processEvents()
+            self.assertFalse(sv._section_switches["journal"].isChecked())
+            self.assertTrue(sv._section_switches["logs"].isChecked())
+            sv._section_switches["logs"].setChecked(False)
+            self.assertTrue(emitted)
+            self.assertIn("logs", emitted[-1])
+            self.assertIn("journal", emitted[-1])
+
+            # Silent sync does not emit and updates internal _pos
+            prev_len = len(emitted)
+            sv.sync_disabled_sections(list(TOGGLEABLE_SECTION_IDS))
+            self.assertEqual(len(emitted), prev_len)
+            self.assertFalse(sv._section_switches["profiles"].isChecked())
+            self.assertEqual(sv._section_switches["profiles"]._pos, 0.0)
+            sv.sync_disabled_sections([])
+            self.assertTrue(sv._section_switches["profiles"].isChecked())
+            self.assertEqual(sv._section_switches["profiles"]._pos, 1.0)
+
+            sv.close()
+            sv.deleteLater()
+
+    def test_launcher_github_self_updater(self) -> None:
+        from unittest.mock import MagicMock
+
+        from src.github_client import GitHubAsset, GitHubRelease
+        from src.self_updater import (
+            LAUNCHER_GITHUB_OWNER,
+            LAUNCHER_GITHUB_REPO,
+            check_launcher_github_update,
+            compute_file_sha256,
+            download_launcher_github_update,
+            is_newer_launcher_version,
+        )
+
+        # Version comparison
+        self.assertTrue(is_newer_launcher_version("v2.1.0", "2.0.0"))
+        self.assertTrue(is_newer_launcher_version("v2.0.1", "2.0.0"))
+        self.assertTrue(is_newer_launcher_version("2.0.0", "2.0.0-rc.1"))
+        self.assertFalse(is_newer_launcher_version("v2.0.0", "2.0.0"))
+        self.assertFalse(is_newer_launcher_version("v1.9.9", "2.0.0"))
+        self.assertFalse(is_newer_launcher_version("v2.0.0-rc.1", "2.0.0"))
+        self.assertFalse(is_newer_launcher_version("latest", "2.0.0"))
+
+        # Check up-to-date
+        same_rel = GitHubRelease(tag_name="v2.0.0", name="v2.0.0", html_url="https://example.com/v2.0.0")
+        client = MagicMock()
+        client.fetch_releases.return_value = ([same_rel], "etag-1", False)
+        res_same = check_launcher_github_update(client, current_version="2.0.0")
+        client.fetch_releases.assert_called_with(LAUNCHER_GITHUB_OWNER, LAUNCHER_GITHUB_REPO, etag="")
+        self.assertFalse(res_same.update_available)
+        self.assertEqual(res_same.latest_version, "v2.0.0")
+
+        # Check newer release with SHA-256 in body
+        real_exe = Path(sys.executable)
+        real_sha = compute_file_sha256(real_exe)
+        exe_asset = GitHubAsset(
+            name="UnifiedToolLauncher.exe",
+            download_url="https://example.com/UnifiedToolLauncher.exe",
+            size=real_exe.stat().st_size,
+        )
+        new_rel = GitHubRelease(
+            tag_name="v2.1.0",
+            name="v2.1.0",
+            html_url="https://example.com/v2.1.0",
+            body=f"Release notes\n{real_sha}  UnifiedToolLauncher.exe\n",
+            assets=[exe_asset],
+        )
+        pre_rel = GitHubRelease(tag_name="v3.0.0-alpha.1", name="alpha", prerelease=True)
+        client.fetch_releases.return_value = ([pre_rel, new_rel], "etag-2", False)
+        res_new = check_launcher_github_update(client, current_version="2.0.0", etag="etag-1")
+        self.assertTrue(res_new.update_available)
+        self.assertEqual(res_new.latest_version, "v2.1.0")
+        self.assertEqual(res_new.expected_sha256, real_sha)
+        self.assertIsNotNone(res_new.exe_asset)
+
+        # Download valid PE binary
+        import shutil
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_client = MagicMock()
+
+            def _copy_valid(_url, dest, **_kw):
+                shutil.copy2(real_exe, dest)
+                return real_sha
+
+            dl_client.download_file.side_effect = _copy_valid
+            ok, out_path, info, err = download_launcher_github_update(
+                new_rel,
+                exe_asset,
+                dl_client,
+                dest_dir=Path(tmp),
+                expected_sha256=real_sha,
+            )
+            self.assertTrue(ok, err)
+            self.assertIsNotNone(out_path)
+            self.assertTrue(out_path.exists())
+            self.assertTrue(info.pe_valid)
+            self.assertEqual(info.sha256, real_sha)
+
+            # Reject corrupted/non-PE binary
+            def _write_bad(_url, dest, **_kw):
+                Path(dest).write_bytes(b"NOT_A_PE")
+                return "0" * 64
+
+            dl_client.download_file.side_effect = _write_bad
+            ok_bad, out_bad, _info_bad, err_bad = download_launcher_github_update(
+                new_rel,
+                exe_asset,
+                dl_client,
+                dest_dir=Path(tmp),
+                expected_sha256="",
+            )
+            self.assertFalse(ok_bad)
+            self.assertIsNone(out_bad)
+            self.assertTrue(bool(err_bad))
+
+
+if __name__ == "__main__":
+    unittest.main()
