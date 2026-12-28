@@ -87,9 +87,6 @@ python -m venv .venv
 ```text
 .
 ├── assets/                  # Иконка и ресурсы приложения
-├── docs/
-│   ├── SPEC.md              # ТЗ и архитектура проекта
-│   └── TESTING.md           # Критерии приёмки и QA-цикл
 ├── scripts/                 # PowerShell-скрипты QA-проверок
 ├── src/
 │   ├── disk_sweep/          # Модуль безопасной очистки диска
@@ -109,18 +106,3 @@ python -m venv .venv
 ├── UnifiedToolLauncher.spec # Спецификация PyInstaller
 └── version_info.txt         # Информация о версии PE-файла
 ```
-
----
-
-## Документация
-
-- [Техническое задание и архитектура (SPEC.md)](docs/SPEC.md)
-- [Критерии приёмки и QA (TESTING.md)](docs/TESTING.md)
-- [История изменений (CHANGELOG.md)](CHANGELOG.md)
-- [Участие в разработке (CONTRIBUTING.md)](CONTRIBUTING.md)
-
----
-
-## Лицензия
-
-Проект распространяется под лицензией [MIT](LICENSE).
