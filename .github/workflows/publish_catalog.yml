@@ -1,0 +1,289 @@
+name: Publish catalog.json
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "Release target type"
+        required: true
+        type: choice
+        options: [launcher, tool]
+        default: launcher
+      tag:
+        description: "Release tag (e.g. v2.1.1 or tool-nethelper-v1.2.0)"
+        required: true
+        type: string
+      tool_id:
+        description: "Tool ID (only for kind=tool)"
+        required: false
+        type: string
+        default: ""
+      tool_name:
+        description: "Tool display name (only for kind=tool)"
+        required: false
+        type: string
+        default: ""
+      archive_type:
+        description: "Archive type for tool (zip or exe)"
+        required: false
+        type: choice
+        options: [zip, exe]
+        default: zip
+
+permissions:
+  contents: write
+
+concurrency:
+  group: catalog-publish
+  cancel-in-progress: false
+
+jobs:
+  update-catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main (for scripts/update_catalog.py)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: repo
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Fetch existing catalog.json from gh-pages (or seed from published releases)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p pages_out
+          if git -C repo ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" pages_repo
+            if [ -f pages_repo/catalog.json ]; then
+              cp pages_repo/catalog.json pages_out/catalog.json
+            fi
+          fi
+          if [ ! -f pages_out/catalog.json ]; then
+            echo '{"schema_version": 1, "generated_at": "", "launcher": [], "tools": []}' > pages_out/catalog.json
+            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" > /tmp/releases.json || echo '[]' > /tmp/releases.json
+            python - <<'PY'
+          import json
+          import re
+          import subprocess
+          from pathlib import Path
+
+          data = json.loads(Path("/tmp/releases.json").read_text(encoding="utf-8"))
+          if not isinstance(data, list):
+              raise SystemExit(0)
+
+          # Seed oldest -> newest so latest ends up at index 0
+          published = [r for r in data if isinstance(r, dict) and not r.get("draft")]
+          published.sort(key=lambda r: str(r.get("published_at") or ""))
+
+          sha_re = re.compile(r"([0-9a-fA-F]{64})\s+\*?`?UnifiedToolLauncher\.exe", re.IGNORECASE)
+          digest_re = re.compile(r"sha256:([0-9a-fA-F]{64})", re.IGNORECASE)
+          tool_tag_re = re.compile(r"^tool-([a-zA-Z0-9_-]+)-(v?.+)$")
+
+          for rel in published:
+              tag = str(rel.get("tag_name") or "").strip()
+              if not tag:
+                  continue
+              body = str(rel.get("body") or "")
+              pub_at = str(rel.get("published_at") or "")
+              is_pre = bool(rel.get("prerelease", False))
+              channel = "prerelease" if is_pre else "stable"
+              assets = [a for a in (rel.get("assets") or []) if isinstance(a, dict)]
+
+              m_tool = tool_tag_re.match(tag)
+              if m_tool:
+                  tool_id, ver = m_tool.group(1), m_tool.group(2)
+                  asset = next(
+                      (a for a in assets if str(a.get("name") or "").lower().endswith((".zip", ".exe"))),
+                      None,
+                  )
+                  if not asset:
+                      continue
+                  dm = digest_re.search(str(asset.get("digest") or ""))
+                  sha = dm.group(1).lower() if dm else ""
+                  if not sha:
+                      continue
+                  name = str(asset.get("name") or "")
+                  atype = "exe" if name.lower().endswith(".exe") else "zip"
+                  cmd = [
+                      "python", "repo/scripts/update_catalog.py",
+                      "--catalog", "pages_out/catalog.json",
+                      "--type", "tool",
+                      "--tool-id", tool_id,
+                      "--tool-name", tool_id,
+                      "--version", ver,
+                      "--channel", channel,
+                      "--date", pub_at,
+                      "--url", str(asset.get("browser_download_url") or ""),
+                      "--sha256", sha,
+                      "--size", str(int(asset.get("size") or 0)),
+                      "--archive-type", atype,
+                      "--notes", body,
+                  ]
+              else:
+                  asset = next(
+                      (a for a in assets if str(a.get("name") or "").lower() == "unifiedtoollauncher.exe"),
+                      None,
+                  )
+                  if not asset:
+                      asset = next(
+                          (a for a in assets if str(a.get("name") or "").lower().endswith(".exe")),
+                          None,
+                      )
+                  if not asset:
+                      continue
+                  dm = digest_re.search(str(asset.get("digest") or ""))
+                  sha = dm.group(1).lower() if dm else ""
+                  if not sha:
+                      bm = sha_re.search(body)
+                      sha = bm.group(1).lower() if bm else ""
+                  if not sha:
+                      continue
+                  ver = tag.lstrip("v")
+                  cmd = [
+                      "python", "repo/scripts/update_catalog.py",
+                      "--catalog", "pages_out/catalog.json",
+                      "--type", "launcher",
+                      "--version", ver,
+                      "--channel", channel,
+                      "--date", pub_at,
+                      "--url", str(asset.get("browser_download_url") or ""),
+                      "--sha256", sha,
+                      "--size", str(int(asset.get("size") or 0)),
+                      "--notes", body,
+                  ]
+              subprocess.run(cmd, check=False)
+          PY
+          fi
+
+      - name: Download release asset and prepend entry to catalog.json
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REL_TAG: ${{ github.event.release.tag_name }}
+          REL_PRERELEASE: ${{ github.event.release.prerelease }}
+          REL_PUBLISHED_AT: ${{ github.event.release.published_at }}
+          REL_BODY: ${{ github.event.release.body }}
+          IN_KIND: ${{ inputs.kind }}
+          IN_TAG: ${{ inputs.tag }}
+          IN_TOOL_ID: ${{ inputs.tool_id }}
+          IN_TOOL_NAME: ${{ inputs.tool_name }}
+          IN_ARCHIVE_TYPE: ${{ inputs.archive_type }}
+        run: |
+          set -euo pipefail
+          mkdir -p release_assets
+
+          TAG="${REL_TAG:-$IN_TAG}"
+          if [ -z "$TAG" ]; then
+            echo "Release tag is empty" >&2
+            exit 1
+          fi
+
+          # Determine target type & version (convention: tool-<id>-vX.Y.Z for tools, vX.Y.Z for launcher)
+          KIND="${IN_KIND:-}"
+          TOOL_ID="${IN_TOOL_ID:-}"
+          VERSION="$TAG"
+          if [ -z "$KIND" ]; then
+            if [[ "$TAG" =~ ^tool-([a-zA-Z0-9_-]+)-(v?.+)$ ]]; then
+              KIND="tool"
+              TOOL_ID="${BASH_REMATCH[1]}"
+              VERSION="${BASH_REMATCH[2]}"
+            else
+              KIND="launcher"
+              VERSION="${TAG#v}"
+            fi
+          else
+            VERSION="${VERSION#v}"
+          fi
+
+          CHANNEL="stable"
+          if [ "${REL_PRERELEASE:-false}" = "true" ] || [[ "$VERSION" =~ -(alpha|beta|rc|pre|nightly) ]]; then
+            CHANNEL="prerelease"
+          fi
+
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release_assets
+
+          if [ "$KIND" = "launcher" ]; then
+            ASSET_FILE="$(find release_assets -maxdepth 1 -type f -name 'UnifiedToolLauncher.exe' | head -n 1)"
+            if [ -z "$ASSET_FILE" ]; then
+              ASSET_FILE="$(find release_assets -maxdepth 1 -type f -name '*.exe' | head -n 1)"
+            fi
+          else
+            ASSET_FILE="$(find release_assets -maxdepth 1 -type f \( -name '*.zip' -o -name '*.exe' \) | head -n 1)"
+          fi
+
+          if [ -z "$ASSET_FILE" ] || [ ! -f "$ASSET_FILE" ]; then
+            echo "No release asset (.exe/.zip) found for tag $TAG" >&2
+            exit 1
+          fi
+
+          ASSET_NAME="$(basename "$ASSET_FILE")"
+          ASSET_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ASSET_NAME}"
+          DATE_STR="${REL_PUBLISHED_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+          ARCHIVE_TYPE="${IN_ARCHIVE_TYPE:-}"
+          if [ -z "$ARCHIVE_TYPE" ]; then
+            ARCHIVE_TYPE="${ASSET_NAME##*.}"
+          fi
+
+          printf '%s' "${REL_BODY:-}" > release_assets/notes.txt
+
+          ARGS=(
+            --catalog pages_out/catalog.json
+            --type "$KIND"
+            --version "$VERSION"
+            --channel "$CHANNEL"
+            --date "$DATE_STR"
+            --url "$ASSET_URL"
+            --file "$ASSET_FILE"
+            --notes-file release_assets/notes.txt
+          )
+
+          if [ "$KIND" = "tool" ]; then
+            ARGS+=(
+              --tool-id "$TOOL_ID"
+              --tool-name "${IN_TOOL_NAME:-$TOOL_ID}"
+              --repo-url "https://github.com/${GITHUB_REPOSITORY}"
+              --archive-type "$ARCHIVE_TYPE"
+            )
+          fi
+
+          python repo/scripts/update_catalog.py "${ARGS[@]}"
+
+      - name: Publish updated catalog.json to gh-pages branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ github.event.release.tag_name }}
+          IN_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          COMMIT_TAG="${REL_TAG:-$IN_TAG}"
+          if [ -d pages_repo ]; then
+            cp pages_out/catalog.json pages_repo/catalog.json
+            cd pages_repo
+          else
+            mkdir -p pages_repo
+            cp pages_out/catalog.json pages_repo/catalog.json
+            cd pages_repo
+            git init -b gh-pages
+            git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          fi
+          touch .nojekyll
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add catalog.json .nojekyll
+          if git diff --cached --quiet; then
+            echo "catalog.json is already up to date."
+            exit 0
+          fi
+          git commit -m "chore(catalog): publish release ${COMMIT_TAG}"
+          git push origin gh-pages

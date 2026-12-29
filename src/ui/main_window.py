@@ -50,13 +50,14 @@ from src.paths import (
     is_frozen,
     set_custom_data_dir,
 )
+from src.catalog_client import CatalogClient, CatalogLauncherRelease
 from src.process_manager import ProcessManager
 from src.scheduler import TaskScheduler
 from src.self_updater import (
     LAUNCHER_GITHUB_REPO_URL,
     LauncherUpdateCheckResult,
-    check_launcher_github_update,
-    download_launcher_github_update,
+    check_launcher_catalog_update,
+    download_launcher_catalog_release,
     launch_offline_self_update,
 )
 from src.version import APP_VERSION
@@ -266,11 +267,11 @@ class MainWindow(FramelessBaseWindow):
         self.launcher_update_btn.clicked.connect(self._on_header_launcher_update_clicked)
         header_row.addWidget(self.launcher_update_btn)
 
-        self.gh_check_all_btn = QPushButton("↻ Проверить GitHub")
+        self.gh_check_all_btn = QPushButton("↻ Проверить обновления")
         self.gh_check_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.gh_check_all_btn.setToolTip("Проверить обновления для всех карточек из GitHub")
+        self.gh_check_all_btn.setToolTip("Проверить обновления утилит из catalog.json")
         self.gh_check_all_btn.clicked.connect(lambda: self._run_github_update_check(manual=True))
-        self.gh_check_all_btn.setVisible(any(t.source_type == "github_releases" for t in self.tools))
+        self.gh_check_all_btn.setVisible(any(t.is_online_managed for t in self.tools))
         header_row.addWidget(self.gh_check_all_btn)
 
         self.data_dir_btn = QPushButton("📁 Папка data")
@@ -504,8 +505,9 @@ class MainWindow(FramelessBaseWindow):
         v.disabled_sections_changed.connect(self._apply_disabled_sections)
         v.check_launcher_update_requested.connect(lambda: self.check_launcher_update(manual=True))
         v.install_launcher_update_requested.connect(self._install_found_launcher_update)
+        v.install_selected_launcher_version_requested.connect(self._prompt_install_selected_launcher_release)
         if self._launcher_check_running:
-            v.set_launcher_update_state("checking", "Проверка обновлений на GitHub...")
+            v.set_launcher_update_state("checking", "Загрузка catalog.json...")
         elif self._launcher_latest_result is not None:
             res = self._launcher_latest_result
             if res.update_available:
@@ -515,11 +517,12 @@ class MainWindow(FramelessBaseWindow):
                     result=res,
                 )
             elif res.error:
-                v.set_launcher_update_state("error", f"Ошибка проверки: {res.error}")
+                v.set_launcher_update_state("error", f"Ошибка проверки: {res.error}", result=res)
             else:
                 v.set_launcher_update_state(
                     "up_to_date",
                     f"Установлена актуальная версия (v{APP_VERSION}).",
+                    result=res,
                 )
         return v
 
@@ -1157,7 +1160,7 @@ class MainWindow(FramelessBaseWindow):
         act_custom = menu.addAction(tr("add.custom"))
         act_apps = menu.addAction(tr("add.apps"))
         act_folder = menu.addAction(tr("add.folder"))
-        act_github = menu.addAction("Установить из GitHub (по ссылке)...")
+        act_github = menu.addAction("Установить из каталога / GitHub / архива...")
         act_file.triggered.connect(self._add_single_file)
         act_custom.triggered.connect(self._add_custom_command)
         act_apps.triggered.connect(self._add_from_installed)
@@ -1256,18 +1259,24 @@ class MainWindow(FramelessBaseWindow):
             self._save_tools_and_sync()
             self._rebuild_cards()
 
+    def _make_catalog_client(self) -> CatalogClient:
+        return CatalogClient(
+            catalog_url=self.settings.catalog_url,
+            ttl_minutes=self.settings.catalog_cache_ttl_min,
+        )
+
     def _add_from_github(self) -> None:
         from src.ui.dialogs import AddFolderToolDialog, scan_folder_helper
         from src.ui.github_dialogs import GitHubInstallDialog
 
-        gh_dlg = GitHubInstallDialog(github_token=self.settings.github_token, parent=self)
+        gh_dlg = GitHubInstallDialog(catalog_client=self._make_catalog_client(), parent=self)
         if not gh_dlg.exec() or not gh_dlg.install_dir:
             return
         scan = scan_folder_helper(gh_dlg.install_dir)
         if not scan.all_candidates:
             QMessageBox.information(
                 self,
-                "Установка из GitHub",
+                "Установка утилиты",
                 f"Архив распакован в:\n{gh_dlg.install_dir}\n\nНо исполняемые файлы (.exe/.bat/.cmd) не найдены.",
             )
             return
@@ -1276,7 +1285,8 @@ class MainWindow(FramelessBaseWindow):
             tool = dlg.result_tool
             meta = gh_dlg.github_meta
             tool.id = str(meta.get("id") or tool.id)
-            tool.source_type = "github_releases"
+            tool.source_type = str(meta.get("source_type") or "catalog")
+            tool.catalog_tool_id = str(meta.get("catalog_tool_id") or "")
             tool.repo_url = str(meta.get("repo_url") or "")
             tool.channel = str(meta.get("channel") or "stable")
             tool.installed_version = str(meta.get("installed_version") or "")
@@ -1287,13 +1297,17 @@ class MainWindow(FramelessBaseWindow):
             tool.etag = str(meta.get("etag") or "")
             tool.install_root = str(meta.get("install_root") or "")
             self.tools.append(tool)
-            self.journal.log("github_install", f"Установлен с GitHub: {tool.name}", f"{tool.repo_url} ({tool.installed_version})")
+            self.journal.log(
+                "github_install",
+                f"Установлен инструмент: {tool.name}",
+                f"{tool.catalog_tool_id or tool.repo_url or tool.asset_name} ({tool.installed_version or 'local'})",
+            )
             self._save_tools_and_sync()
             self._rebuild_cards()
 
     # ---- tool actions & popover ----
     def _on_expand_card(self, tool_id: str) -> None:
-        from src.github_updater import has_rollback_backup
+        from src.github_updater import get_rollback_backup_info
 
         if self.popover.isVisible() and self.popover.current_tool_id() == tool_id:
             self.popover.close_popover()
@@ -1304,12 +1318,14 @@ class MainWindow(FramelessBaseWindow):
             return
         for tid, c in self._cards.items():
             c.set_expanded(tid == tool_id)
+        rb_info = get_rollback_backup_info(tool)
         self.popover.show_for_card(
             tool,
             self.process_manager.get_status(tool_id),
             card.footer,
             process_count=self.process_manager.get_process_count(tool_id),
-            has_rollback=has_rollback_backup(tool),
+            has_rollback=rb_info is not None,
+            backup_version=(rb_info.get("version") or "") if rb_info else "",
         )
 
     def _on_popover_closed(self, tool_id: str) -> None:
@@ -1412,14 +1428,14 @@ class MainWindow(FramelessBaseWindow):
     def _run_github_update_check(self, manual: bool = False) -> None:
         if self._gh_check_running:
             return
-        gh_tools = [t for t in self.tools if t.source_type == "github_releases" and t.repo_url]
+        gh_tools = [t for t in self.tools if t.is_online_managed]
         if not gh_tools:
             return
         self._gh_check_running = True
-        token = self.settings.github_token
+        catalog_client = self._make_catalog_client()
         if hasattr(self, "gh_check_all_btn"):
             self.gh_check_all_btn.setEnabled(False)
-            self.gh_check_all_btn.setText("⟳ Проверка GitHub…")
+            self.gh_check_all_btn.setText("⟳ Проверка…")
         for t in gh_tools:
             self._gh_card_states[t.id] = ("checking", "")
             card = self._cards.get(t.id)
@@ -1431,14 +1447,16 @@ class MainWindow(FramelessBaseWindow):
             from src.github_updater import check_tool_update
 
             results: list[tuple[str, bool, str, object, str]] = []
-            client = GitHubClient(token=token)
+            cat_res = catalog_client.fetch_catalog(force_refresh=manual)
+            client = GitHubClient()
             try:
                 for t in gh_tools:
                     try:
                         if manual:
                             t.etag = ""
-                        has_upd, rel, ver = check_tool_update(t, client)
-                        results.append((t.id, has_upd, ver, rel, ""))
+                        has_upd, rel, ver = check_tool_update(t, client, catalog_manifest=cat_res.manifest)
+                        warn = cat_res.warning if (cat_res.is_stale and t.source_type == "catalog") else ""
+                        results.append((t.id, has_upd, ver, rel, warn))
                     except Exception as exc:
                         results.append((t.id, False, "", None, str(exc)))
             finally:
@@ -1448,30 +1466,33 @@ class MainWindow(FramelessBaseWindow):
 
     def _check_single_github_tool(self, tool_id: str) -> None:
         tool = self._get_tool(tool_id)
-        if not tool or tool.source_type != "github_releases":
+        if not tool or not tool.is_online_managed:
             return
-        if not tool.repo_url:
+        if tool.source_type != "catalog" and not tool.repo_url:
             self._gh_card_states[tool_id] = ("error", "Не указан URL репозитория")
             card = self._cards.get(tool_id)
             if card:
                 card.apply_github_visual_state("error", "Не указан URL репозитория")
-            QMessageBox.information(self, "Проверка обновлений", "У карточки не указана ссылка на репозиторий GitHub.")
             return
         self._gh_card_states[tool_id] = ("checking", "")
         card = self._cards.get(tool_id)
         if card:
             card.set_checking_update(True)
-        token = self.settings.github_token
+        catalog_client = self._make_catalog_client()
 
         def _worker() -> None:
             from src.github_client import GitHubClient
             from src.github_updater import check_tool_update
 
-            client = GitHubClient(token=token)
+            cat_res = catalog_client.fetch_catalog(force_refresh=True)
+            client = GitHubClient()
             try:
                 tool.etag = ""
-                has_upd, rel, ver = check_tool_update(tool, client)
-                self.github_single_check_done.emit(tool.id, has_upd, ver, rel, "")
+                has_upd, rel, ver = check_tool_update(tool, client, catalog_manifest=cat_res.manifest)
+                err = cat_res.warning if (cat_res.is_stale and tool.source_type == "catalog") else ""
+                if not err and cat_res.manifest is None and tool.source_type == "catalog":
+                    err = cat_res.error
+                self.github_single_check_done.emit(tool.id, has_upd, ver, rel, err)
             except Exception as exc:
                 self.github_single_check_done.emit(tool.id, False, "", None, str(exc))
 
@@ -1483,22 +1504,23 @@ class MainWindow(FramelessBaseWindow):
         save_tools(self.tools)
         if not tool:
             return
-        if err:
+        is_cache_warn = bool(err) and "из кэша" in err.lower()
+        if err and not is_cache_warn:
             self._gh_card_states[tool_id] = ("error", err)
             if card:
                 card.update_tool(tool, category_label=self._category_badge_label(tool.category))
                 card.apply_github_visual_state("error", err)
-            QMessageBox.warning(self, f"Проверка обновлений: {tool.name}", err)
             return
         if has_upd and rel is not None:
             self._gh_card_states[tool_id] = ("update_available", ver)
             if card:
                 card.update_tool(tool, category_label=self._category_badge_label(tool.category))
                 card.apply_github_visual_state("update_available", ver)
+            extra = f"\n\n⚠ {err}" if is_cache_warn else ""
             ans = QMessageBox.question(
                 self,
                 f"Доступно обновление: {tool.name}",
-                f"Установлена: {tool.installed_version or '—'}\nДоступна: {ver}\n\nОбновить сейчас?",
+                f"Установлена: {tool.installed_version or '—'}\nДоступна: {ver}{extra}\n\nОбновить сейчас?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if ans == QMessageBox.StandardButton.Yes:
@@ -1507,18 +1529,12 @@ class MainWindow(FramelessBaseWindow):
                 asset = pick_best_windows_asset(rel)
                 if asset is not None:
                     self._start_github_update_worker(tool, rel, asset)
-                else:
-                    QMessageBox.warning(self, "Обновление", "В релизе нет доступных файлов для скачивания.")
         else:
-            self._gh_card_states[tool_id] = ("up_to_date", tool.installed_version or "")
+            detail = f"{tool.installed_version or ''} ({err})" if is_cache_warn else (tool.installed_version or "")
+            self._gh_card_states[tool_id] = ("up_to_date", detail)
             if card:
                 card.update_tool(tool, category_label=self._category_badge_label(tool.category))
-                card.apply_github_visual_state("up_to_date", tool.installed_version or "")
-            QMessageBox.information(
-                self,
-                f"Проверка обновлений: {tool.name}",
-                f"Установлена актуальная версия ({tool.installed_version or '—'}).",
-            )
+                card.apply_github_visual_state("up_to_date", detail)
 
     def _on_github_check_done(self, results: list) -> None:
         self._gh_check_running = False
@@ -1535,7 +1551,7 @@ class MainWindow(FramelessBaseWindow):
             if not tool:
                 continue
             card = self._cards.get(tid)
-            if err:
+            if err and "из кэша" not in err.lower():
                 errors_count += 1
                 self._gh_card_states[tid] = ("error", err)
                 if card:
@@ -1565,13 +1581,13 @@ class MainWindow(FramelessBaseWindow):
             if updates_count > 0:
                 self.gh_check_all_btn.setText(f"⬆ Обновлений: {updates_count}")
             elif errors_count > 0:
-                self.gh_check_all_btn.setText(f"⚠ Ошибок Git: {errors_count}")
+                self.gh_check_all_btn.setText(f"⚠ Ошибок: {errors_count}")
             else:
-                self.gh_check_all_btn.setText("✓ GitHub актуален")
+                self.gh_check_all_btn.setText("✓ Всё актуально")
             self.gh_check_all_btn.setEnabled(True)
             QTimer.singleShot(
                 4500,
-                lambda: self.gh_check_all_btn.setText("↻ Проверить GitHub")
+                lambda: self.gh_check_all_btn.setText("↻ Проверить обновления")
                 if not self._gh_check_running and hasattr(self, "gh_check_all_btn")
                 else None,
             )
@@ -1584,11 +1600,11 @@ class MainWindow(FramelessBaseWindow):
             card.set_updating_progress(True, text)
 
     def _start_github_update_worker(self, tool: ToolItem, rel, asset) -> None:
-        token = self.settings.github_token
         self._gh_card_states[tool.id] = ("updating", "0%")
         card = self._cards.get(tool.id)
         if card:
             card.set_updating_progress(True, "0%")
+        require_sha = tool.source_type == "catalog"
 
         def _worker() -> None:
             from src.github_client import GitHubClient
@@ -1598,9 +1614,15 @@ class MainWindow(FramelessBaseWindow):
                 pct = int((done * 100) / total) if total > 0 else 0
                 self.github_update_progress.emit(tool.id, pct, msg)
 
-            client = GitHubClient(token=token)
+            client = GitHubClient()
             ok, msg = update_github_tool(
-                tool, rel, asset, client, process_manager=self.process_manager, progress_cb=_prog
+                tool,
+                rel,
+                asset,
+                client,
+                process_manager=self.process_manager,
+                progress_cb=_prog,
+                require_sha256=require_sha,
             )
             self.github_update_done.emit(tool.id, ok, msg)
 
@@ -1627,18 +1649,44 @@ class MainWindow(FramelessBaseWindow):
 
     def _update_github_tool(self, tool_id: str) -> None:
         tool = self._get_tool(tool_id)
-        if not tool or tool.source_type != "github_releases":
+        if not tool or not tool.is_online_managed:
             return
-        token = self.settings.github_token
+        catalog_client = self._make_catalog_client()
 
         def _worker() -> None:
             from src.github_client import GitHubClient, parse_github_repo_url, pick_best_windows_asset
             from src.github_updater import update_github_tool
 
-            client = GitHubClient(token=token)
+            client = GitHubClient()
             try:
+                cat_res = catalog_client.fetch_catalog(force_refresh=False)
+                if cat_res.manifest is not None:
+                    entry = cat_res.manifest.find_tool(tool.catalog_tool_id or tool.id, tool.repo_url)
+                    if entry is not None and entry.releases:
+                        eligible = [
+                            r for r in entry.releases if tool.channel == "prerelease" or r.channel != "prerelease"
+                        ] or list(entry.releases)
+                        latest_rel = eligible[0].to_github_release()
+                        asset = pick_best_windows_asset(latest_rel)
+                        if asset is None:
+                            self.github_update_done.emit(tool.id, False, "В манифесте нет файла для скачивания.")
+                            return
+                        ok, msg = update_github_tool(
+                            tool,
+                            latest_rel,
+                            asset,
+                            client,
+                            process_manager=self.process_manager,
+                            require_sha256=True,
+                        )
+                        self.github_update_done.emit(tool.id, ok, msg)
+                        return
+                if tool.source_type == "catalog":
+                    self.github_update_done.emit(tool.id, False, cat_res.error or "Утилита не найдена в catalog.json.")
+                    return
+
                 owner, repo = parse_github_repo_url(tool.repo_url)
-                rels, etag, _ = client.fetch_releases(owner, repo)
+                rels, etag, _ = client.fetch_releases_atom(owner, repo)
                 if etag:
                     tool.etag = etag
                 eligible = [r for r in (rels or []) if tool.channel == "prerelease" or not r.prerelease] or (rels or [])
@@ -1646,6 +1694,7 @@ class MainWindow(FramelessBaseWindow):
                     self.github_update_done.emit(tool.id, False, "Подходящих релизов не найдено.")
                     return
                 latest = eligible[0]
+                client.enrich_release_assets(owner, repo, latest)
                 asset = pick_best_windows_asset(latest)
                 if asset is None:
                     self.github_update_done.emit(tool.id, False, "В релизе нет доступных файлов для скачивания.")
@@ -1661,11 +1710,11 @@ class MainWindow(FramelessBaseWindow):
         from src.ui.github_dialogs import GitHubVersionSwitchDialog
 
         tool = self._get_tool(tool_id)
-        if not tool or tool.source_type != "github_releases":
+        if not tool or not tool.is_online_managed:
             return
         dlg = GitHubVersionSwitchDialog(
             tool,
-            github_token=self.settings.github_token,
+            catalog_client=self._make_catalog_client(),
             process_manager=self.process_manager,
             parent=self,
         )
@@ -1677,7 +1726,7 @@ class MainWindow(FramelessBaseWindow):
         from src.github_updater import rollback_github_tool
 
         tool = self._get_tool(tool_id)
-        if not tool or tool.source_type != "github_releases":
+        if not tool or not tool.is_online_managed:
             return
         ans = QMessageBox.question(
             self,
@@ -1892,16 +1941,16 @@ class MainWindow(FramelessBaseWindow):
         self.launcher_update_btn.setText("⟳ Проверка…")
         sv = self._views.get("settings")
         if sv is not None and hasattr(sv, "set_launcher_update_state"):
-            sv.set_launcher_update_state("checking", "Проверка обновлений на GitHub...")
+            sv.set_launcher_update_state("checking", "Загрузка catalog.json...")
 
-        token = self.settings.github_token
-        etag = "" if manual else self._launcher_release_etag
+        catalog_client = self._make_catalog_client()
 
         def _worker() -> None:
-            from src.github_client import GitHubClient
-
-            client = GitHubClient(token=token)
-            res = check_launcher_github_update(client, current_version=APP_VERSION, etag=etag)
+            res = check_launcher_catalog_update(
+                catalog_client,
+                current_version=APP_VERSION,
+                force_refresh=manual,
+            )
             self.launcher_update_check_done.emit(res, manual)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1913,10 +1962,7 @@ class MainWindow(FramelessBaseWindow):
         assert isinstance(res, LauncherUpdateCheckResult)
         if res.etag:
             self._launcher_release_etag = res.etag
-        if res.not_modified and self._launcher_latest_result is not None:
-            res = self._launcher_latest_result
-        else:
-            self._launcher_latest_result = res
+        self._launcher_latest_result = res
 
         sv = self._views.get("settings")
         self.launcher_update_btn.setEnabled(True)
@@ -1926,21 +1972,36 @@ class MainWindow(FramelessBaseWindow):
             self.launcher_update_btn.setObjectName("")
             self.launcher_update_btn.style().unpolish(self.launcher_update_btn)
             self.launcher_update_btn.style().polish(self.launcher_update_btn)
-            self.launcher_update_btn.setText(tr("header.check_launcher_update"))
+            self.launcher_update_btn.setText("⚠ Офлайн")
+            self.launcher_update_btn.setToolTip(res.error)
             if sv is not None and hasattr(sv, "set_launcher_update_state"):
-                sv.set_launcher_update_state("error", f"Ошибка проверки обновлений: {res.error}")
-            if manual:
-                QMessageBox.warning(self, "Проверка обновлений", f"Не удалось проверить обновления на GitHub:\n{res.error}")
+                sv.set_launcher_update_state("error", f"Не удалось обновить каталог: {res.error}", result=res)
+            QTimer.singleShot(
+                5000,
+                lambda: self.launcher_update_btn.setText(tr("header.check_launcher_update"))
+                if not self._launcher_check_running and not self._launcher_download_running
+                else None,
+            )
             return
+
+        if res.is_stale_cache and res.cache_warning:
+            self.launcher_update_btn.setToolTip(res.cache_warning)
+        else:
+            self.launcher_update_btn.setToolTip(
+                "Проверить обновление лаунчера из catalog.json (без токенов и лимитов API)"
+            )
 
         if res.update_available:
             self.launcher_update_btn.setObjectName("AccentBtn")
             self.launcher_update_btn.style().unpolish(self.launcher_update_btn)
             self.launcher_update_btn.style().polish(self.launcher_update_btn)
             self.launcher_update_btn.setText(f"⬆ {res.latest_version}")
-            self.launcher_update_banner_lbl.setText(
+            banner_txt = (
                 f"⬆ Доступна новая версия Unified Tool Launcher {res.latest_version} (текущая v{APP_VERSION})."
             )
+            if res.is_stale_cache:
+                banner_txt += " (из кэша)"
+            self.launcher_update_banner_lbl.setText(banner_txt)
             if not self._launcher_update_banner_dismissed:
                 self.launcher_update_banner.show()
             if sv is not None and hasattr(sv, "set_launcher_update_state"):
@@ -1958,12 +2019,12 @@ class MainWindow(FramelessBaseWindow):
                 )
             return
 
-        # Up to date
+        # Up to date (never show blocking modal on stale cache)
         self.launcher_update_banner.hide()
         self.launcher_update_btn.setObjectName("")
         self.launcher_update_btn.style().unpolish(self.launcher_update_btn)
         self.launcher_update_btn.style().polish(self.launcher_update_btn)
-        self.launcher_update_btn.setText(f"✓ v{APP_VERSION}")
+        self.launcher_update_btn.setText(f"✓ v{APP_VERSION} (кэш)" if res.is_stale_cache else f"✓ v{APP_VERSION}")
         QTimer.singleShot(
             4500,
             lambda: self.launcher_update_btn.setText(tr("header.check_launcher_update"))
@@ -1973,13 +2034,65 @@ class MainWindow(FramelessBaseWindow):
             else None,
         )
         if sv is not None and hasattr(sv, "set_launcher_update_state"):
-            sv.set_launcher_update_state("up_to_date", f"Установлена актуальная версия (v{APP_VERSION}).")
-        if manual:
+            status_msg = (
+                f"Показана кэшированная версия каталога (установлена v{APP_VERSION})."
+                if res.is_stale_cache
+                else f"Установлена актуальная версия (v{APP_VERSION})."
+            )
+            sv.set_launcher_update_state("up_to_date", status_msg, result=res)
+        if manual and not res.is_stale_cache:
             QMessageBox.information(
                 self,
                 "Обновление лаунчера",
                 f"У вас установлена актуальная версия Unified Tool Launcher (v{APP_VERSION}).",
             )
+
+    def _prompt_install_selected_launcher_release(self, launcher_rel: object) -> None:
+        assert isinstance(launcher_rel, CatalogLauncherRelease)
+        ver = launcher_rel.version
+        sha_short = f"{launcher_rel.sha256[:16]}…" if launcher_rel.sha256 else "не указан"
+        notes = f"\n\nОписание:\n{launcher_rel.notes}" if launcher_rel.notes else ""
+        if not is_frozen():
+            QMessageBox.information(
+                self,
+                "Установка версии лаунчера",
+                f"Выбрана версия: {ver} ({launcher_rel.channel})\nSHA-256: {sha_short}{notes}\n\n"
+                "Автоматическая замена .exe доступна только в собранном UnifiedToolLauncher.exe.",
+            )
+            return
+        ans = QMessageBox.question(
+            self,
+            "Установка выбранной версии",
+            f"Скачать и установить Unified Tool Launcher {ver} ({launcher_rel.channel})?\n"
+            f"Текущая версия: v{APP_VERSION}\nSHA-256: {sha_short}{notes}\n\n"
+            "Текущий .exe сохранится локально для быстрого офлайн-отката.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        if self._launcher_download_running:
+            return
+        self._launcher_download_running = True
+        self.launcher_update_btn.setEnabled(False)
+        self.launcher_update_btn.setText("⬇ 0%")
+        sv = self._views.get("settings")
+        if sv is not None and hasattr(sv, "set_launcher_update_state"):
+            sv.set_launcher_update_state("downloading", f"Загрузка {ver}...", progress=0)
+        catalog_client = self._make_catalog_client()
+
+        def _worker() -> None:
+            def _prog(done: int, total: int, _msg: str) -> None:
+                pct = int((done * 100) / total) if total > 0 else 0
+                self.launcher_update_download_progress.emit(pct, f"Загрузка {ver}: {pct}%")
+
+            ok, exe_path, info, err = download_launcher_catalog_release(
+                launcher_rel,
+                catalog_client,
+                progress_cb=_prog,
+            )
+            self.launcher_update_download_done.emit(ok, exe_path, info, err)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _prompt_install_launcher_update(self, res: LauncherUpdateCheckResult) -> None:
         rel = res.release
@@ -2035,21 +2148,22 @@ class MainWindow(FramelessBaseWindow):
                 progress=0,
             )
 
-        token = self.settings.github_token
+        catalog_client = self._make_catalog_client()
+        cat_rel = CatalogLauncherRelease(
+            version=res.latest_version,
+            url=str(getattr(res.exe_asset, "download_url", "") or ""),
+            sha256=res.expected_sha256,
+            size=int(getattr(res.exe_asset, "size", 0) or 0),
+        )
 
         def _worker() -> None:
-            from src.github_client import GitHubClient
-
             def _prog(done: int, total: int, _msg: str) -> None:
                 pct = int((done * 100) / total) if total > 0 else 0
                 self.launcher_update_download_progress.emit(pct, f"Загрузка {res.latest_version}: {pct}%")
 
-            client = GitHubClient(token=token)
-            ok, exe_path, info, err = download_launcher_github_update(
-                res.release,
-                res.exe_asset,
-                client,
-                expected_sha256=res.expected_sha256,
+            ok, exe_path, info, err = download_launcher_catalog_release(
+                cat_rel,
+                catalog_client,
                 progress_cb=_prog,
             )
             self.launcher_update_download_done.emit(ok, exe_path, info, err)

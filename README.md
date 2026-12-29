@@ -3,7 +3,7 @@
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![PyQt6](https://img.shields.io/badge/UI-PyQt6-41CD52?logo=qt&logoColor=white)
-![Version](https://img.shields.io/badge/version-2.1.0-6C8CFF)
+![Version](https://img.shields.io/badge/version-2.1.1-6C8CFF)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 Современный десктопный лаунчер и центр утилит для Windows (собирается в единый `.exe`), позволяющий из одного окна управлять приложениями, `.bat`/`.cmd`-скриптами (включая `zapret-discord-youtube`), профилями запуска, сетью, дисками и автозагрузкой.
@@ -22,8 +22,9 @@
 - **Настраиваемые разделы меню «Управление»:** включение и скрытие встроенных модулей через контекстное меню сайдбара или вкладку «Разделы меню» в настройках с синхронизацией быстрого меню в трее.
 
 ### Установка и обновления
-- **Встроенный GitHub-установщик и автообновлятор:** установка по URL репозитория, выбор канала (`stable` / `prerelease`), тега/версии и Windows-ассета, фоновая проверка с `ETag`, сохранение пользовательских путей (`preserve_paths`), резервное копирование и откат.
-- **Самообновление `.exe` (онлайн и офлайн):** проверка новых релизов на GitHub (`bronza10a/unified-tool-launcher`, с поддержкой `ETag`), скачивание со сверкой `SHA256SUMS.txt`, проверка PE-версии и безопасный откат через `.bak`.
+- **Статический каталог `catalog.json` (без токена и без лимитов REST API):** проверка обновлений лаунчера и утилит из настраиваемого URL манифеста (`raw.githubusercontent.com` / GitHub Pages) с полной историей версий, локальным TTL-кэшем (15–30 мин), `ETag` / `If-Modified-Since` и неблокирующим офлайн-fallback (при `404` от GitHub автоматически используется `releases.atom`).
+- **Установка из любых источников:** из каталога `catalog.json`, из чужих GitHub-репозиториев через `releases.atom` / `tags.atom`, по прямой ссылке на `.zip`/`.exe` или из локального архива/папки с сохранением пользовательских путей (`preserve_paths`).
+- **Выбор любой версии и офлайн-откат:** установка и откат к любой прошлой версии лаунчера и утилит из `catalog.json` с проверкой `SHA-256`, а также быстрый офлайн-откат из локального бэкапа (`data/backups/launcher_prev` и `.bak` для лаунчера, `backups/` для утилит).
 
 ### Встроенные утилиты
 - **Disk Sweep** — безопасная очистка диска по настраиваемым правилам, с карантином и защитой от удаления занятых/системных файлов.
@@ -87,15 +88,16 @@ python -m venv .venv
 ```text
 .
 ├── assets/                  # Иконка и ресурсы приложения
-├── scripts/                 # PowerShell-скрипты QA-проверок
+├── scripts/                 # PowerShell-скрипты QA-проверок и update_catalog.py
 ├── src/
 │   ├── disk_sweep/          # Модуль безопасной очистки диска
 │   ├── net_doctor/          # Модуль диагностики сети и speedtest
 │   ├── ui/                  # Интерфейс PyQt6, окна, виджеты и диалоги
-│   ├── github_client.py     # Клиент GitHub API (релизы, теги, ETag)
+│   ├── catalog_client.py    # Статический манифест catalog.json, TTL-кэш и SHA-256
+│   ├── github_client.py     # Atom-ленты (releases.atom) и прямые загрузки без REST API и токенов
 │   ├── github_updater.py    # Установка, обновление и откат инструментов
 │   ├── process_manager.py   # Запуск и остановка деревьев процессов
-│   ├── self_updater.py      # Офлайн-обновление UnifiedToolLauncher.exe
+│   ├── self_updater.py      # Самообновление UnifiedToolLauncher.exe и офлайн-бэкапы
 │   ├── theme_engine.py      # Движок тем и генерация QSS
 │   └── ...
 ├── tests/                   # Модульные тесты (unittest)

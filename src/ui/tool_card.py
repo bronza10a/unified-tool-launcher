@@ -231,10 +231,10 @@ class ToolCard(QFrame):
         self.admin_label.setVisible(tool.run_as_admin)
         badges_col.addWidget(self.admin_label, 0, Qt.AlignmentFlag.AlignRight)
 
-        self.update_badge = QLabel("GitHub")
+        self.update_badge = QLabel("Каталог")
         self.update_badge.setObjectName("UpdateBadge")
         self.update_badge.setProperty("gh_state", "idle")
-        self.update_badge.setVisible(tool.source_type == "github_releases")
+        self.update_badge.setVisible(tool.is_online_managed)
         badges_col.addWidget(self.update_badge, 0, Qt.AlignmentFlag.AlignRight)
 
         top_row.addLayout(badges_col)
@@ -267,12 +267,12 @@ class ToolCard(QFrame):
         self.status_label.setObjectName("ToolMeta")
         footer_layout.addWidget(self.status_label, 1)
 
-        self.check_update_btn = QPushButton("↻ Git")
+        self.check_update_btn = QPushButton("↻ Обн.")
         self.check_update_btn.setObjectName("CardUpdateBtn")
         self.check_update_btn.setProperty("gh_state", "idle")
-        self.check_update_btn.setToolTip("Проверить обновление на GitHub")
+        self.check_update_btn.setToolTip("Проверить обновление")
         self.check_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.check_update_btn.setVisible(tool.source_type == "github_releases")
+        self.check_update_btn.setVisible(tool.is_online_managed)
         self.check_update_btn.clicked.connect(lambda: self.check_update_requested.emit(self.tool.id))
         footer_layout.addWidget(self.check_update_btn)
 
@@ -318,14 +318,14 @@ class ToolCard(QFrame):
         self._refresh_icon()
 
     def _has_available_update(self) -> bool:
-        if self.tool.source_type != "github_releases" or not self.tool.latest_available_version:
+        if not self.tool.is_online_managed or not self.tool.latest_available_version:
             return False
         cur = str(self.tool.installed_version or "").strip().lstrip("vV").strip()
         lat = str(self.tool.latest_available_version or "").strip().lstrip("vV").strip()
         return bool(lat) and lat != cur
 
     def apply_github_visual_state(self, state: str | None = None, detail: str = "") -> None:
-        is_gh = self.tool.source_type == "github_releases"
+        is_gh = self.tool.is_online_managed
         self.update_badge.setVisible(is_gh)
         self.check_update_btn.setVisible(is_gh)
         if not is_gh:
@@ -387,10 +387,12 @@ class ToolCard(QFrame):
             btn_enabled = True
         else:  # idle
             short_ver = ver[:10] + ("…" if len(ver) > 10 else "")
-            badge_txt = f"GH · {short_ver}" if ver != "—" else "GitHub"
-            badge_tip = f"GitHub: {self.tool.repo_url or 'не указан'}\nВерсия: {ver}\nКлик — проверить обновления{last_chk}"
+            prefix = "CAT" if self.tool.source_type == "catalog" else "GH"
+            badge_txt = f"{prefix} · {short_ver}" if ver != "—" else ("Каталог" if prefix == "CAT" else "GitHub")
+            src_label = self.tool.catalog_tool_id or self.tool.repo_url or "не указан"
+            badge_tip = f"Источник: {src_label}\nВерсия: {ver}\nКлик — проверить обновления{last_chk}"
             btn_txt = "↻ Git"
-            btn_tip = "Проверить обновления на GitHub"
+            btn_tip = "Проверить обновления"
             btn_enabled = True
 
         self.update_badge.setText(badge_txt)
@@ -538,7 +540,7 @@ class ToolCard(QFrame):
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton:
-            if self.update_badge.isVisible() and self.tool.source_type == "github_releases":
+            if self.update_badge.isVisible() and self.tool.is_online_managed:
                 badge_pt = self.update_badge.mapFrom(self, event.position().toPoint())
                 if self.update_badge.rect().adjusted(-4, -4, 4, 4).contains(badge_pt):
                     if self.check_update_btn.isEnabled():

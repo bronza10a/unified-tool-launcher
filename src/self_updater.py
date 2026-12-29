@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from src.action_journal import get_action_journal
-from src.paths import get_data_dir, is_frozen
+from src.paths import get_backups_dir, get_data_dir, is_frozen
 from src.version import APP_VERSION
 from src.win_utils import clean_child_env
 
@@ -38,6 +41,11 @@ class LauncherUpdateCheckResult:
     etag: str = ""
     not_modified: bool = False
     error: str = ""
+    all_releases: list[Any] = field(default_factory=list)
+    from_cache: bool = False
+    is_stale_cache: bool = False
+    cache_warning: str = ""
+    fetched_at_iso: str = ""
 
 
 def _split_version_tag(version_str: str) -> tuple[str, bool]:
@@ -209,6 +217,134 @@ def check_launcher_github_update(
         )
 
 
+def check_launcher_catalog_update(
+    catalog_client: Any,
+    current_version: str = APP_VERSION,
+    channel: str = "stable",
+    force_refresh: bool = False,
+) -> LauncherUpdateCheckResult:
+    """Check static catalog.json for launcher updates and full version history (no API / token)."""
+    res = catalog_client.fetch_catalog(force_refresh=force_refresh)
+    if res.manifest is None:
+        return LauncherUpdateCheckResult(
+            update_available=False,
+            current_version=current_version,
+            error=res.error or "Не удалось загрузить catalog.json.",
+        )
+
+    all_releases = list(res.manifest.launcher or [])
+    eligible = [
+        r for r in all_releases if channel == "prerelease" or str(getattr(r, "channel", "stable")) != "prerelease"
+    ]
+    if not eligible:
+        return LauncherUpdateCheckResult(
+            update_available=False,
+            current_version=current_version,
+            all_releases=all_releases,
+            etag=res.etag,
+            not_modified=res.not_modified,
+            from_cache=res.from_cache,
+            is_stale_cache=res.is_stale,
+            cache_warning=res.warning,
+            fetched_at_iso=res.fetched_at_iso,
+        )
+
+    latest = eligible[0]
+    latest_ver = str(getattr(latest, "version", "") or "").strip()
+    newer = is_newer_launcher_version(latest_ver, current_version)
+    gh_rel = latest.to_github_release()
+    exe_asset = pick_launcher_exe_asset(gh_rel)
+    sha = str(getattr(latest, "sha256", "") or "").strip().lower()
+    return LauncherUpdateCheckResult(
+        update_available=newer,
+        current_version=current_version,
+        latest_version=latest_ver,
+        release=gh_rel,
+        exe_asset=exe_asset,
+        expected_sha256=sha,
+        etag=res.etag,
+        not_modified=res.not_modified,
+        all_releases=all_releases,
+        from_cache=res.from_cache,
+        is_stale_cache=res.is_stale,
+        cache_warning=res.warning,
+        fetched_at_iso=res.fetched_at_iso,
+    )
+
+
+def download_launcher_catalog_release(
+    launcher_rel: Any,
+    catalog_client: Any,
+    dest_dir: Path | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, Path | None, UpdateBinaryInfo | None, str]:
+    """Download any launcher version from catalog.json with mandatory SHA-256 and PE verification."""
+    url = str(getattr(launcher_rel, "url", "") or "").strip()
+    sha = str(getattr(launcher_rel, "sha256", "") or "").strip().lower()
+    size = max(0, int(getattr(launcher_rel, "size", 0) or 0))
+    ver = str(getattr(launcher_rel, "version", "") or "release").strip()
+    if not url:
+        return False, None, None, "В манифесте не указана ссылка на скачивание."
+    if not re.fullmatch(r"[0-9a-f]{64}", sha) and url.lower().endswith(f"/{LAUNCHER_EXE_ASSET_NAME.lower()}"):
+        sums_url = url.rsplit("/", 1)[0] + f"/{LAUNCHER_SUMS_ASSET_NAME}"
+        try:
+            with tempfile.TemporaryDirectory(prefix="utl_sums_") as tmp_s:
+                sums_path = Path(tmp_s) / LAUNCHER_SUMS_ASSET_NAME
+                catalog_client.download_verified(
+                    sums_url,
+                    sums_path,
+                    expected_sha256="",
+                    require_sha256=False,
+                )
+                content = sums_path.read_text(encoding="utf-8", errors="replace")
+                found = _parse_sha256_for_asset(content, LAUNCHER_EXE_ASSET_NAME)
+                if not found:
+                    lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+                    if len(lines) == 1:
+                        m = re.match(r"^([0-9a-fA-F]{64})(?:\s|$)", lines[0])
+                        if m:
+                            found = m.group(1).lower()
+                if found:
+                    sha = found
+        except Exception:
+            pass
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        return False, None, None, "В манифесте отсутствует корректный SHA-256 для этой версии."
+
+    target_dir = Path(dest_dir) if dest_dir is not None else (get_data_dir() / "updates")
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        target_dir = Path(tempfile.gettempdir()) / "utl_updates"
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", ver).strip("._") or "release"
+    dest_path = target_dir / f"UnifiedToolLauncher_{safe_tag}.exe"
+    try:
+        catalog_client.download_verified(
+            url,
+            dest_path,
+            expected_sha256=sha,
+            expected_size=size,
+            require_sha256=True,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+    except Exception as exc:
+        dest_path.unlink(missing_ok=True)
+        return False, None, None, str(exc)
+
+    info = inspect_update_binary(dest_path)
+    if not info.pe_valid:
+        dest_path.unlink(missing_ok=True)
+        return False, None, info, info.error or "Некорректный PE-файл."
+    if info.sha256.lower() != sha:
+        dest_path.unlink(missing_ok=True)
+        return False, None, info, "Проверка целостности SHA-256 не пройдена."
+    return True, dest_path, info, ""
+
+
 def download_launcher_github_update(
     release: Any,
     exe_asset: Any,
@@ -356,12 +492,76 @@ def inspect_update_binary(exe_path: Path | str) -> UpdateBinaryInfo:
         return UpdateBinaryInfo(p, 0, "", False, "", error=str(exc))
 
 
-def get_current_exe_backup_path() -> Path | None:
-    if not is_frozen():
+def get_managed_launcher_backup_dir(data_dir: Path | None = None) -> Path:
+    bdir = get_backups_dir(data_dir) / "launcher_prev"
+    bdir.mkdir(parents=True, exist_ok=True)
+    return bdir
+
+
+def stage_current_launcher_backup(
+    exe_path: Path | None = None,
+    version: str = APP_VERSION,
+    data_dir: Path | None = None,
+) -> Path | None:
+    """Copy current launcher executable into data\\backups\\launcher_prev\\ with metadata for offline rollback."""
+    src = Path(exe_path).resolve() if exe_path is not None else (Path(sys.executable).resolve() if is_frozen() else None)
+    if src is None or not src.is_file():
         return None
-    cur = Path(sys.executable).resolve()
-    bak = cur.with_name(f"{cur.name}.bak")
-    return bak if bak.exists() else None
+    try:
+        bdir = get_managed_launcher_backup_dir(data_dir)
+        dst = bdir / LAUNCHER_EXE_ASSET_NAME
+        shutil.copy2(src, dst)
+        meta = {
+            "version": str(version or APP_VERSION),
+            "sha256": compute_file_sha256(dst),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "source_name": src.name,
+        }
+        (bdir / "backup_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return dst
+    except OSError:
+        return None
+
+
+def get_launcher_backup_info(data_dir: Path | None = None) -> dict[str, Any] | None:
+    """Return path and metadata of the most recent local backup for offline launcher rollback."""
+    candidates: list[dict[str, Any]] = []
+    if is_frozen():
+        cur = Path(sys.executable).resolve()
+        bak = cur.with_name(f"{cur.name}.bak")
+        if bak.is_file():
+            candidates.append(
+                {
+                    "path": bak,
+                    "version": read_pe_file_version(bak),
+                    "created_at": datetime.fromtimestamp(bak.stat().st_mtime, tz=timezone.utc).isoformat(),
+                }
+            )
+    managed_dir = get_backups_dir(data_dir) / "launcher_prev"
+    managed_exe = managed_dir / LAUNCHER_EXE_ASSET_NAME
+    if managed_exe.is_file():
+        ver = ""
+        created_at = ""
+        meta_file = managed_dir / "backup_meta.json"
+        if meta_file.is_file():
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                ver = str(meta.get("version") or "").strip()
+                created_at = str(meta.get("created_at") or "").strip()
+            except Exception:
+                pass
+        if not ver:
+            ver = read_pe_file_version(managed_exe)
+        candidates.append({"path": managed_exe, "version": ver, "created_at": created_at})
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+    return candidates[0]
+
+
+def get_current_exe_backup_path(data_dir: Path | None = None) -> Path | None:
+    info = get_launcher_backup_info(data_dir)
+    return info["path"] if info is not None else None
 
 
 def launch_offline_self_update(new_exe_path: Path | str, *, is_rollback: bool = False) -> tuple[bool, str]:
@@ -376,6 +576,9 @@ def launch_offline_self_update(new_exe_path: Path | str, *, is_rollback: bool = 
     bak = dst.with_name(f"{dst.name}.bak")
     if not src.exists():
         return False, "Файл обновления не найден."
+
+    if not is_rollback:
+        stage_current_launcher_backup(dst, version=APP_VERSION)
 
     pid = os.getpid()
     fd, cmd_path_str = tempfile.mkstemp(prefix="utl_self_update_", suffix=".cmd")

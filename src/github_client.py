@@ -1,39 +1,50 @@
-"""Lightweight GitHub REST API client with ETag caching, rate-limit handling, and verified downloads."""
+"""Token-free GitHub Atom feed & direct URL client with ETag/If-Modified-Since and verified downloads."""
 
 from __future__ import annotations
 
 import hashlib
-import json
+import html
 import os
 import re
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
-API_BASE = "https://api.github.com"
-_USER_AGENT = "UnifiedToolLauncher/1.0"
+from src.version import APP_VERSION
+
+_USER_AGENT = f"UnifiedToolLauncher/{APP_VERSION}"
+_ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
 _SHA256_RE = re.compile(r"sha256:([0-9a-fA-F]{64})")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _REPO_URL_RE = re.compile(
     r"^(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+?)(?:\.git)?(?:/.*)?$"
 )
 _SHORT_REPO_RE = re.compile(r"^([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+?)(?:\.git)?$")
+_PRERELEASE_RE = re.compile(r"(?:^|[-._])(alpha|beta|rc|pre|preview|nightly|dev|canary)(?:[-._0-9]|$)", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_ASSET_HREF_RE = re.compile(
+    r'<a\b[^>]*href="([^"]*/releases/download/[^"]+)"[^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+_REL_TAG_LINK_RE = re.compile(r"/releases/tag/([^/?#]+)")
 
 
 class GitHubApiError(RuntimeError):
-    """Generic GitHub API / network error."""
+    """Generic network / feed error when talking to GitHub without REST API."""
 
 
 class GitHubRateLimitError(GitHubApiError):
-    """Raised when GitHub returns 403/429 due to rate limits."""
+    """Raised when a remote server responds with HTTP 403/429."""
 
     def __init__(self, status_code: int, reset_at: str = "", message: str = "") -> None:
         self.status_code = status_code
         self.reset_at = reset_at
-        super().__init__(message or f"Превышен лимит запросов GitHub API (HTTP {status_code}).")
+        super().__init__(message or f"Сервер временно ограничил запросы (HTTP {status_code}).")
 
 
 @dataclass
@@ -67,7 +78,7 @@ class GitHubRelease:
         if self.prerelease:
             tags.append("pre-release")
         if self.is_tag_fallback:
-            tags.append("tag/branch")
+            tags.append("tag")
         suffix = f" ({', '.join(tags)})" if tags else ""
         base = self.tag_name or self.name or "version"
         return f"{base}{suffix}"
@@ -80,8 +91,7 @@ def parse_github_repo_url(raw_url: str) -> tuple[str, str]:
     m = _REPO_URL_RE.match(text) or _SHORT_REPO_RE.match(text)
     if not m:
         raise ValueError("Некорректный URL GitHub. Пример: https://github.com/owner/repo")
-    owner, repo = m.group(1), m.group(2)
-    return owner, repo
+    return m.group(1), m.group(2)
 
 
 def normalize_repo_url(raw_url: str) -> str:
@@ -89,11 +99,195 @@ def normalize_repo_url(raw_url: str) -> str:
     return f"https://github.com/{owner}/{repo}"
 
 
+def is_direct_download_url(raw_url: str) -> bool:
+    text = str(raw_url or "").strip()
+    if not text.lower().startswith(("http://", "https://")):
+        return False
+    try:
+        path = urllib.parse.urlparse(text).path.lower()
+    except Exception:
+        return False
+    return path.endswith((".zip", ".exe"))
+
+
+def make_direct_url_release(
+    raw_url: str,
+    version: str = "",
+    sha256: str = "",
+) -> tuple[GitHubRelease, GitHubAsset]:
+    url = str(raw_url or "").strip()
+    parsed = urllib.parse.urlparse(url)
+    filename = Path(urllib.parse.unquote(parsed.path)).name or "package.zip"
+    inferred_ver = str(version or "").strip()
+    if not inferred_ver:
+        m = re.search(r"/releases/download/([^/]+)/", parsed.path)
+        if m:
+            inferred_ver = urllib.parse.unquote(m.group(1)).strip()
+        else:
+            vm = re.search(r"(v?\d+\.\d+(?:\.\d+)?(?:[-._][A-Za-z0-9]+)?)", filename)
+            inferred_ver = vm.group(1) if vm else "direct"
+    norm_sha = str(sha256 or "").strip().lower()
+    if norm_sha.startswith("sha256:"):
+        norm_sha = norm_sha.split(":", 1)[1].strip()
+    if norm_sha and not _SHA256_HEX_RE.fullmatch(norm_sha):
+        raise ValueError("Указан некорректный SHA-256 (ожидается 64 hex-символа).")
+    asset = GitHubAsset(name=filename, download_url=url, size=0, sha256=norm_sha)
+    rel = GitHubRelease(
+        tag_name=inferred_ver,
+        name=filename,
+        html_url=url,
+        is_latest=True,
+        assets=[asset],
+    )
+    return rel, asset
+
+
+def _strip_html(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    text = re.sub(r"<br\s*/?>", "\n", raw_html, flags=re.IGNORECASE)
+    text = re.sub(r"</p\s*>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"</li\s*>", "\n", text, flags=re.IGNORECASE)
+    text = _HTML_TAG_RE.sub("", text)
+    lines = [ln.strip() for ln in html.unescape(text).splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
 def _extract_sha256_from_digest(digest: str | None) -> str:
     if not digest:
         return ""
     m = _SHA256_RE.search(str(digest))
     return m.group(1).lower() if m else ""
+
+
+def parse_releases_atom(
+    xml_text: str,
+    owner: str,
+    repo: str,
+    *,
+    is_tag_fallback: bool = False,
+) -> list[GitHubRelease]:
+    """Parse GitHub releases.atom or tags.atom XML into GitHubRelease objects."""
+    text = str(xml_text or "").strip()
+    if not text:
+        return []
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise GitHubApiError(f"Ошибка разбора Atom-ленты GitHub: {exc}") from exc
+
+    entries = root.findall("atom:entry", _ATOM_NS)
+    if not entries:
+        entries = root.findall("entry")
+
+    releases: list[GitHubRelease] = []
+    first_stable_seen = False
+    for entry in entries:
+        title_el = entry.find("atom:title", _ATOM_NS)
+        if title_el is None:
+            title_el = entry.find("title")
+        title = (title_el.text or "").strip() if title_el is not None else ""
+
+        id_el = entry.find("atom:id", _ATOM_NS)
+        if id_el is None:
+            id_el = entry.find("id")
+        entry_id = (id_el.text or "").strip() if id_el is not None else ""
+
+        href = ""
+        for link_el in entry.findall("atom:link", _ATOM_NS) or entry.findall("link"):
+            rel_attr = str(link_el.attrib.get("rel") or "alternate").lower()
+            cand = str(link_el.attrib.get("href") or "").strip()
+            if cand and rel_attr == "alternate":
+                href = cand
+                break
+            if cand and not href:
+                href = cand
+
+        tag = ""
+        if href:
+            tm = _REL_TAG_LINK_RE.search(href)
+            if tm:
+                tag = urllib.parse.unquote(tm.group(1)).strip()
+        if not tag and entry_id:
+            if "/" in entry_id:
+                tag = entry_id.rsplit("/", 1)[-1].strip()
+        if not tag:
+            tag = title
+        if not tag:
+            continue
+
+        updated_el = entry.find("atom:updated", _ATOM_NS)
+        if updated_el is None:
+            updated_el = entry.find("updated")
+        published_at = (updated_el.text or "").strip() if updated_el is not None else ""
+
+        content_el = entry.find("atom:content", _ATOM_NS)
+        if content_el is None:
+            content_el = entry.find("content")
+        body = _strip_html(content_el.text or "") if content_el is not None else ""
+
+        prerelease = bool(_PRERELEASE_RE.search(tag) or _PRERELEASE_RE.search(title))
+        is_latest = False
+        if not prerelease and not first_stable_seen:
+            is_latest = True
+            first_stable_seen = True
+
+        tag_q = urllib.parse.quote(tag, safe="")
+        zip_url = f"https://github.com/{owner}/{repo}/archive/refs/tags/{tag_q}.zip"
+        html_url = href or (
+            f"https://github.com/{owner}/{repo}/tree/{tag_q}"
+            if is_tag_fallback
+            else f"https://github.com/{owner}/{repo}/releases/tag/{tag_q}"
+        )
+
+        releases.append(
+            GitHubRelease(
+                tag_name=tag,
+                name=title or tag,
+                html_url=html_url,
+                prerelease=prerelease,
+                is_latest=is_latest,
+                is_tag_fallback=is_tag_fallback,
+                published_at=published_at,
+                body=body,
+                zipball_url=zip_url,
+            )
+        )
+    return releases
+
+
+def parse_expanded_assets_html(html_text: str, owner: str, repo: str) -> list[GitHubAsset]:
+    """Extract release download links (and nearby sha256 digests) from GitHub expanded_assets HTML."""
+    text = str(html_text or "")
+    if not text:
+        return []
+    assets: list[GitHubAsset] = []
+    seen_urls: set[str] = set()
+    for m in _ASSET_HREF_RE.finditer(text):
+        raw_href = html.unescape(m.group(1).strip())
+        if raw_href.startswith("/"):
+            dl_url = f"https://github.com{raw_href}"
+        elif raw_href.lower().startswith(("http://", "https://")):
+            dl_url = raw_href
+        else:
+            continue
+        if dl_url in seen_urls:
+            continue
+        seen_urls.add(dl_url)
+
+        parsed_path = urllib.parse.urlparse(dl_url).path
+        name = Path(urllib.parse.unquote(parsed_path)).name.strip()
+        if not name:
+            inner = _strip_html(m.group(2)).strip()
+            name = inner.splitlines()[0].strip() if inner else ""
+        if not name:
+            continue
+
+        # Look slightly ahead inside the same list row for GitHub's sha256:... badge
+        window = text[m.end() : m.end() + 600]
+        sha = _extract_sha256_from_digest(window)
+        assets.append(GitHubAsset(name=name, download_url=dl_url, size=0, sha256=sha))
+    return assets
 
 
 def pick_best_windows_asset(release: GitHubRelease) -> GitHubAsset | None:
@@ -105,7 +299,7 @@ def pick_best_windows_asset(release: GitHubRelease) -> GitHubAsset | None:
                 s += 50
             elif name.endswith(".exe"):
                 s += 35
-            elif name.endswith(".7z") or name.endswith(".rar"):
+            elif name.endswith((".7z", ".rar")):
                 s -= 40
             elif name.endswith((".tar.gz", ".tgz", ".dmg", ".appimage", ".deb", ".rpm", ".apk", ".sha256", ".txt", ".md")):
                 s -= 60
@@ -120,8 +314,6 @@ def pick_best_windows_asset(release: GitHubRelease) -> GitHubAsset | None:
             return s
 
         ranked = sorted(release.assets, key=score, reverse=True)
-        if score(ranked[0]) > 0:
-            return ranked[0]
         return ranked[0]
 
     if release.zipball_url:
@@ -134,51 +326,125 @@ def pick_best_windows_asset(release: GitHubRelease) -> GitHubAsset | None:
     return None
 
 
+def _file_url_to_path(raw_url: str) -> Path | None:
+    text = str(raw_url or "").strip()
+    if text.lower().startswith("file://"):
+        parsed = urllib.parse.urlparse(text)
+        local = urllib.request.url2pathname(parsed.path)
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            local = f"//{parsed.netloc}{local}"
+        return Path(local)
+    return None
+
+
 class GitHubClient:
-    def __init__(self, token: str = "", timeout: int = 20) -> None:
-        self.token = str(token or "").strip()
+    """Token-free client using public GitHub Atom feeds and direct downloads (no REST API)."""
+
+    def __init__(self, timeout: int = 20) -> None:
         self.timeout = max(5, int(timeout))
 
-    def _build_headers(self, etag: str = "", accept: str = "application/vnd.github+json") -> dict[str, str]:
+    def _build_headers(
+        self,
+        etag: str = "",
+        last_modified: str = "",
+        accept: str = "application/atom+xml, application/xml, text/xml, */*",
+    ) -> dict[str, str]:
         headers = {
             "User-Agent": _USER_AGENT,
             "Accept": accept,
-            "X-GitHub-Api-Version": "2022-11-28",
         }
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
         if etag:
             headers["If-None-Match"] = etag
+        if last_modified:
+            headers["If-Modified-Since"] = last_modified
         return headers
 
-    def _request_json(self, url: str, etag: str = "") -> tuple[Any | None, str, bool]:
-        req = urllib.request.Request(url, headers=self._build_headers(etag=etag))
+    def _request_text(
+        self,
+        url: str,
+        *,
+        etag: str = "",
+        last_modified: str = "",
+        accept: str = "application/atom+xml, application/xml, text/xml, */*",
+    ) -> tuple[str | None, str, bool]:
+        req = urllib.request.Request(
+            url,
+            headers=self._build_headers(etag=etag, last_modified=last_modified, accept=accept),
+        )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 new_etag = str(resp.headers.get("ETag") or etag or "")
                 raw = resp.read().decode("utf-8", errors="replace")
-                return json.loads(raw), new_etag, False
+                return raw, new_etag, False
         except urllib.error.HTTPError as exc:
             if exc.code == 304:
-                new_etag = str(exc.headers.get("ETag") or etag or "")
+                new_etag = str(exc.headers.get("ETag") or etag or "") if exc.headers else etag
                 return None, new_etag, True
-            remaining = str(exc.headers.get("X-RateLimit-Remaining") or "") if exc.headers else ""
-            reset_at = str(exc.headers.get("X-RateLimit-Reset") or "") if exc.headers else ""
-            if exc.code == 429 or (exc.code == 403 and remaining == "0"):
-                msg = (
-                    "Превышен лимит запросов GitHub API. "
-                    "Подождите или укажите read-only GitHub Token в разделе «Темы и настройки»."
-                )
-                raise GitHubRateLimitError(exc.code, reset_at=reset_at, message=msg) from exc
+            if exc.code in (403, 429):
+                reset_at = str(exc.headers.get("X-RateLimit-Reset") or "") if exc.headers else ""
+                raise GitHubRateLimitError(
+                    exc.code,
+                    reset_at=reset_at,
+                    message=f"GitHub временно ограничил доступ (HTTP {exc.code}). Используйте прямую ссылку на .zip/.exe или локальный архив.",
+                ) from exc
             if exc.code == 404:
-                raise GitHubApiError("Репозиторий или ресурс не найден (HTTP 404).") from exc
-            if exc.code == 401:
-                raise GitHubApiError("Неверный GitHub Token (HTTP 401).") from exc
-            raise GitHubApiError(f"Ошибка GitHub API (HTTP {exc.code}): {exc.reason}") from exc
+                raise GitHubApiError("Репозиторий или лента релизов не найдена (HTTP 404).") from exc
+            raise GitHubApiError(f"Ошибка GitHub (HTTP {exc.code}): {exc.reason}") from exc
         except urllib.error.URLError as exc:
             raise GitHubApiError(f"Сетевая ошибка при обращении к GitHub: {exc.reason}") from exc
         except Exception as exc:
             raise GitHubApiError(f"Ошибка чтения ответа GitHub: {exc}") from exc
+
+    def fetch_releases_atom(
+        self,
+        owner: str,
+        repo: str,
+        etag: str = "",
+        last_modified: str = "",
+    ) -> tuple[list[GitHubRelease] | None, str, bool]:
+        owner_q = urllib.parse.quote(owner, safe="")
+        repo_q = urllib.parse.quote(repo, safe="")
+        releases_url = f"https://github.com/{owner_q}/{repo_q}/releases.atom"
+        xml_text, new_etag, not_mod = self._request_text(
+            releases_url,
+            etag=etag,
+            last_modified=last_modified,
+        )
+        if not_mod:
+            return None, new_etag, True
+
+        releases = parse_releases_atom(xml_text or "", owner, repo, is_tag_fallback=False)
+        if releases:
+            return releases, new_etag, False
+
+        # Fallback: tags.atom (still zero REST API calls)
+        tags_url = f"https://github.com/{owner_q}/{repo_q}/tags.atom"
+        try:
+            tags_xml, tags_etag, _ = self._request_text(tags_url)
+            tag_releases = parse_releases_atom(tags_xml or "", owner, repo, is_tag_fallback=True)
+            if tag_releases:
+                return tag_releases, new_etag or tags_etag, False
+        except GitHubApiError:
+            pass
+
+        return [], new_etag, False
+
+    def enrich_release_assets(self, owner: str, repo: str, release: GitHubRelease) -> GitHubRelease:
+        """Best-effort fetch of binary release assets from public expanded_assets HTML fragment."""
+        if release.assets or release.is_tag_fallback or not release.tag_name:
+            return release
+        owner_q = urllib.parse.quote(owner, safe="")
+        repo_q = urllib.parse.quote(repo, safe="")
+        tag_q = urllib.parse.quote(release.tag_name, safe="")
+        url = f"https://github.com/{owner_q}/{repo_q}/releases/expanded_assets/{tag_q}"
+        try:
+            html_text, _etag, _not_mod = self._request_text(url, accept="text/html, */*")
+            assets = parse_expanded_assets_html(html_text or "", owner, repo)
+            if assets:
+                release.assets = assets
+        except Exception:
+            pass
+        return release
 
     def fetch_releases(
         self,
@@ -186,106 +452,8 @@ class GitHubClient:
         repo: str,
         etag: str = "",
     ) -> tuple[list[GitHubRelease] | None, str, bool]:
-        owner_q = urllib.parse.quote(owner, safe="")
-        repo_q = urllib.parse.quote(repo, safe="")
-        url = f"{API_BASE}/repos/{owner_q}/{repo_q}/releases?per_page=30"
-        data, new_etag, not_modified = self._request_json(url, etag=etag)
-        if not_modified:
-            return None, new_etag, True
-
-        releases: list[GitHubRelease] = []
-        if isinstance(data, list) and data:
-            first_stable_seen = False
-            for entry in data:
-                if not isinstance(entry, dict) or entry.get("draft"):
-                    continue
-                tag = str(entry.get("tag_name") or "").strip()
-                if not tag:
-                    continue
-                pre = bool(entry.get("prerelease", False))
-                is_latest = False
-                if not pre and not first_stable_seen:
-                    is_latest = True
-                    first_stable_seen = True
-
-                assets: list[GitHubAsset] = []
-                for a in entry.get("assets") or []:
-                    if not isinstance(a, dict):
-                        continue
-                    dl = str(a.get("browser_download_url") or "")
-                    aname = str(a.get("name") or "")
-                    if not dl or not aname:
-                        continue
-                    assets.append(
-                        GitHubAsset(
-                            name=aname,
-                            download_url=dl,
-                            size=max(0, int(a.get("size") or 0)),
-                            sha256=_extract_sha256_from_digest(a.get("digest")),
-                            content_type=str(a.get("content_type") or ""),
-                        )
-                    )
-                releases.append(
-                    GitHubRelease(
-                        tag_name=tag,
-                        name=str(entry.get("name") or tag),
-                        html_url=str(entry.get("html_url") or f"https://github.com/{owner}/{repo}/releases/tag/{tag}"),
-                        prerelease=pre,
-                        is_latest=is_latest,
-                        published_at=str(entry.get("published_at") or ""),
-                        body=str(entry.get("body") or ""),
-                        zipball_url=str(entry.get("zipball_url") or ""),
-                        assets=assets,
-                    )
-                )
-            if releases:
-                return releases, new_etag, False
-
-        # Fallback 1: tags
-        tags_data, tags_etag, _ = self._request_json(f"{API_BASE}/repos/{owner_q}/{repo_q}/tags?per_page=30")
-        if isinstance(tags_data, list) and tags_data:
-            for idx, entry in enumerate(tags_data):
-                if not isinstance(entry, dict):
-                    continue
-                tname = str(entry.get("name") or "").strip()
-                if not tname:
-                    continue
-                zip_url = str(entry.get("zipball_url") or f"{API_BASE}/repos/{owner_q}/{repo_q}/zipball/{urllib.parse.quote(tname, safe='')}")
-                releases.append(
-                    GitHubRelease(
-                        tag_name=tname,
-                        name=tname,
-                        html_url=f"https://github.com/{owner}/{repo}/tree/{tname}",
-                        is_latest=(idx == 0),
-                        is_tag_fallback=True,
-                        zipball_url=zip_url,
-                    )
-                )
-            return releases, new_etag or tags_etag, False
-
-        # Fallback 2: branches
-        br_data, br_etag, _ = self._request_json(f"{API_BASE}/repos/{owner_q}/{repo_q}/branches?per_page=10")
-        if isinstance(br_data, list) and br_data:
-            for idx, entry in enumerate(br_data):
-                if not isinstance(entry, dict):
-                    continue
-                bname = str(entry.get("name") or "").strip()
-                if not bname:
-                    continue
-                zip_url = f"{API_BASE}/repos/{owner_q}/{repo_q}/zipball/{urllib.parse.quote(bname, safe='')}"
-                releases.append(
-                    GitHubRelease(
-                        tag_name=bname,
-                        name=bname,
-                        html_url=f"https://github.com/{owner}/{repo}/tree/{bname}",
-                        is_latest=(idx == 0),
-                        is_tag_fallback=True,
-                        zipball_url=zip_url,
-                    )
-                )
-            return releases, new_etag or br_etag, False
-
-        return [], new_etag, False
+        """Alias using public releases.atom / tags.atom feeds without REST API."""
+        return self.fetch_releases_atom(owner, repo, etag=etag)
 
     def download_file(
         self,
@@ -300,29 +468,51 @@ class GitHubClient:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
 
-        req = urllib.request.Request(url, headers=self._build_headers(accept="application/octet-stream"))
         hasher = hashlib.sha256()
         downloaded = 0
+        local_src = _file_url_to_path(url)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                hdr_len = resp.headers.get("Content-Length")
-                total = expected_size or (int(hdr_len) if hdr_len and hdr_len.isdigit() else 0)
-                with open(tmp_path, "wb") as fh:
+            if local_src is not None:
+                total = expected_size or local_src.stat().st_size
+                with open(local_src, "rb") as src_fh, open(tmp_path, "wb") as fh:
                     while True:
                         if cancel_event and cancel_event.is_set():
                             raise GitHubApiError("Загрузка отменена пользователем.")
-                        chunk = resp.read(64 * 1024)
+                        chunk = src_fh.read(64 * 1024)
                         if not chunk:
                             break
                         fh.write(chunk)
                         hasher.update(chunk)
                         downloaded += len(chunk)
                         if progress_cb:
-                            progress_cb(downloaded, total, "Загрузка...")
+                            progress_cb(downloaded, total, "Копирование...")
+            else:
+                req = urllib.request.Request(
+                    url,
+                    headers=self._build_headers(accept="application/octet-stream"),
+                )
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    hdr_len = resp.headers.get("Content-Length")
+                    total = expected_size or (int(hdr_len) if hdr_len and hdr_len.isdigit() else 0)
+                    with open(tmp_path, "wb") as fh:
+                        while True:
+                            if cancel_event and cancel_event.is_set():
+                                raise GitHubApiError("Загрузка отменена пользователем.")
+                            chunk = resp.read(64 * 1024)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            hasher.update(chunk)
+                            downloaded += len(chunk)
+                            if progress_cb:
+                                progress_cb(downloaded, total, "Загрузка...")
         except urllib.error.HTTPError as exc:
             tmp_path.unlink(missing_ok=True)
             if exc.code in (403, 429):
-                raise GitHubRateLimitError(exc.code, message=f"Ошибка доступа/лимита при загрузке (HTTP {exc.code}).") from exc
+                raise GitHubRateLimitError(
+                    exc.code,
+                    message=f"Ошибка доступа/лимита при загрузке (HTTP {exc.code}).",
+                ) from exc
             raise GitHubApiError(f"Ошибка загрузки файла (HTTP {exc.code}): {exc.reason}") from exc
         except Exception as exc:
             tmp_path.unlink(missing_ok=True)

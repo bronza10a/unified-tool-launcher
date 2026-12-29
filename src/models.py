@@ -74,8 +74,9 @@ class ToolItem:
     run_as_admin: bool = False
     show_console: bool = False
     auto_start_with_launcher: bool = False
-    # GitHub Releases installer & updater fields (backward compatible)
-    source_type: str = "local"  # "local" | "github_releases"
+    # Catalog / GitHub installer & updater fields (backward compatible)
+    source_type: str = "local"  # "local" | "catalog" | "github_releases"
+    catalog_tool_id: str = ""
     repo_url: str = ""
     channel: str = "stable"  # "stable" | "prerelease"
     installed_version: str = ""
@@ -87,13 +88,17 @@ class ToolItem:
     last_checked_at: str = ""
     install_root: str = ""
 
+    @property
+    def is_online_managed(self) -> bool:
+        return self.source_type in ("catalog", "github_releases")
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ToolItem:
         src_type = str(data.get("source_type") or "local")
-        if src_type not in ("local", "github_releases"):
+        if src_type not in ("local", "catalog", "github_releases"):
             src_type = "local"
         channel = str(data.get("channel") or "stable")
         if channel not in ("stable", "prerelease"):
@@ -114,6 +119,7 @@ class ToolItem:
             show_console=bool(data.get("show_console", False)),
             auto_start_with_launcher=bool(data.get("auto_start_with_launcher", False)),
             source_type=src_type,
+            catalog_tool_id=str(data.get("catalog_tool_id") or "").strip(),
             repo_url=str(data.get("repo_url") or ""),
             channel=channel,
             installed_version=str(data.get("installed_version") or ""),
@@ -197,6 +203,11 @@ def default_categories() -> list[CategoryItem]:
     ]
 
 
+DEFAULT_CATALOG_URL = (
+    "https://raw.githubusercontent.com/bronza10a/unified-tool-launcher/gh-pages/catalog.json"
+)
+
+
 @dataclass
 class AppSettings:
     active_theme_id: str = "soft_dark"
@@ -206,7 +217,8 @@ class AppSettings:
     autostart_windows: bool = False
     poll_interval_ms: int = 1500
     categories: list[CategoryItem] = field(default_factory=default_categories)
-    github_token: str = ""
+    catalog_url: str = DEFAULT_CATALOG_URL
+    catalog_cache_ttl_min: int = 20
     github_check_interval_min: int = 30
     glass_enabled: bool = False
     glass_opacity: float = 0.78
@@ -242,6 +254,11 @@ class AppSettings:
             gh_interval = max(0, min(1440, int(data.get("github_check_interval_min", 30))))
         except (TypeError, ValueError):
             gh_interval = 30
+        try:
+            ttl_min = max(15, min(30, int(data.get("catalog_cache_ttl_min", 20))))
+        except (TypeError, ValueError):
+            ttl_min = 20
+        catalog_url = str(data.get("catalog_url") or "").strip() or DEFAULT_CATALOG_URL
         try:
             glass_op = float(data.get("glass_opacity", 0.78))
         except (TypeError, ValueError):
@@ -294,7 +311,8 @@ class AppSettings:
             autostart_windows=bool(data.get("autostart_windows", False)),
             poll_interval_ms=poll,
             categories=categories,
-            github_token=str(data.get("github_token") or "").strip(),
+            catalog_url=catalog_url,
+            catalog_cache_ttl_min=ttl_min,
             github_check_interval_min=gh_interval,
             glass_enabled=bool(data.get("glass_enabled", False)),
             glass_opacity=glass_op,

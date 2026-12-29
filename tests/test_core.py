@@ -1281,10 +1281,14 @@ class TestGitHubInstallerAndUpdater(unittest.TestCase):
         self.assertEqual(legacy.preserve_paths, [])
         self.assertFalse(legacy.auto_update)
 
-        # Legacy AppSettings without GitHub fields
-        old_settings = AppSettings.from_dict({"active_theme_id": "soft_dark"})
-        self.assertEqual(old_settings.github_token, "")
+        # Legacy AppSettings without catalog fields (and ignoring legacy github_token)
+        old_settings = AppSettings.from_dict({"active_theme_id": "soft_dark", "github_token": "ghp_legacy"})
+        self.assertFalse(hasattr(old_settings, "github_token"))
+        self.assertIn("catalog.json", old_settings.catalog_url)
+        self.assertEqual(old_settings.catalog_cache_ttl_min, 20)
         self.assertEqual(old_settings.github_check_interval_min, 30)
+        self.assertEqual(AppSettings.from_dict({"catalog_cache_ttl_min": 5}).catalog_cache_ttl_min, 15)
+        self.assertEqual(AppSettings.from_dict({"catalog_cache_ttl_min": 90}).catalog_cache_ttl_min, 30)
 
         # Repo URL parsing
         self.assertEqual(parse_github_repo_url("https://github.com/Flowseal/zapret-discord-youtube"), ("Flowseal", "zapret-discord-youtube"))
@@ -1312,10 +1316,10 @@ class TestGitHubInstallerAndUpdater(unittest.TestCase):
         from unittest.mock import patch
         from src.github_client import GitHubClient, GitHubRateLimitError
 
-        client = GitHubClient(token="ghp_test")
+        client = GitHubClient()
 
-        # 304 Not Modified via ETag
-        err_304 = urllib.error.HTTPError("https://api.github.com/x", 304, "Not Modified", {"ETag": '"abc"'}, io.BytesIO(b""))
+        # 304 Not Modified via ETag (Atom feed, no REST API)
+        err_304 = urllib.error.HTTPError("https://github.com/owner/repo/releases.atom", 304, "Not Modified", {"ETag": '"abc"'}, io.BytesIO(b""))
         with patch("urllib.request.urlopen", side_effect=err_304):
             rels, etag, not_mod = client.fetch_releases("owner", "repo", etag='"abc"')
             self.assertTrue(not_mod)
@@ -1323,18 +1327,326 @@ class TestGitHubInstallerAndUpdater(unittest.TestCase):
             self.assertEqual(etag, '"abc"')
 
         # 429 Rate Limit
-        err_429 = urllib.error.HTTPError("https://api.github.com/x", 429, "Too Many Requests", {}, io.BytesIO(b""))
+        err_429 = urllib.error.HTTPError("https://github.com/owner/repo/releases.atom", 429, "Too Many Requests", {}, io.BytesIO(b""))
         with patch("urllib.request.urlopen", side_effect=err_429):
             with self.assertRaises(GitHubRateLimitError):
                 client.fetch_releases("owner", "repo")
 
-        # 403 Rate Limit (X-RateLimit-Remaining: 0)
+        # 403 Rate Limit
         err_403 = urllib.error.HTTPError(
-            "https://api.github.com/x", 403, "Forbidden", {"X-RateLimit-Remaining": "0"}, io.BytesIO(b"")
+            "https://github.com/owner/repo/releases.atom", 403, "Forbidden", {}, io.BytesIO(b"")
         )
         with patch("urllib.request.urlopen", side_effect=err_403):
             with self.assertRaises(GitHubRateLimitError):
                 client.fetch_releases("owner", "repo")
+
+    def test_catalog_client_ttl_etag_offline_and_sha256(self) -> None:
+        import hashlib
+        import io
+        import json
+        import urllib.error
+        from unittest.mock import MagicMock, patch
+        from src.catalog_client import CatalogClient
+
+        sample_bytes = b"hello-catalog-binary"
+        sample_sha = hashlib.sha256(sample_bytes).hexdigest()
+        manifest_payload = {
+            "schema_version": 1,
+            "generated_at": "2026-12-29T20:00:00Z",
+            "launcher": [
+                {
+                    "version": "2.1.0",
+                    "channel": "stable",
+                    "date": "2026-12-29T19:00:00Z",
+                    "url": "https://example.com/UnifiedToolLauncher.exe",
+                    "sha256": sample_sha,
+                    "notes": "Newest release",
+                },
+                {
+                    "version": "2.0.0",
+                    "channel": "stable",
+                    "date": "2026-12-01T10:00:00Z",
+                    "url": "https://example.com/UnifiedToolLauncher-2.0.0.exe",
+                    "sha256": "a" * 64,
+                    "notes": "Older release",
+                },
+            ],
+            "tools": [
+                {
+                    "id": "demo-tool",
+                    "name": "Demo Tool",
+                    "repo_url": "https://github.com/example/demo-tool",
+                    "releases": [
+                        {
+                            "version": "1.2.0",
+                            "channel": "stable",
+                            "date": "2026-12-28T00:00:00Z",
+                            "url": "https://example.com/demo-1.2.0.zip",
+                            "sha256": sample_sha,
+                            "archive_type": "zip",
+                        },
+                        {
+                            "version": "1.1.0",
+                            "channel": "stable",
+                            "date": "2026-12-10T00:00:00Z",
+                            "url": "https://example.com/demo-1.1.0.zip",
+                            "sha256": "b" * 64,
+                            "archive_type": "zip",
+                        },
+                    ],
+                }
+            ],
+        }
+        raw_json = json.dumps(manifest_payload).encode("utf-8")
+
+        class _FakeResp:
+            def __init__(self, data: bytes, headers: dict[str, str]):
+                self._buf = io.BytesIO(data)
+                self.headers = headers
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            client = CatalogClient(
+                catalog_url="https://example.com/catalog.json",
+                cache_dir=cache_dir,
+                ttl_minutes=20,
+            )
+
+            # 1. Fresh online fetch caches catalog.json & metadata
+            with patch(
+                "urllib.request.urlopen",
+                return_value=_FakeResp(
+                    raw_json,
+                    {"ETag": '"etag-1"', "Last-Modified": "Tue, 29 Dec 2026 20:00:00 GMT"},
+                ),
+            ) as mock_open:
+                res1 = client.fetch_catalog()
+                self.assertIsNotNone(res1.manifest)
+                self.assertFalse(res1.from_cache)
+                self.assertFalse(res1.is_stale)
+                self.assertEqual(mock_open.call_count, 1)
+                self.assertEqual(len(res1.manifest.launcher), 2)
+                self.assertEqual(len(res1.manifest.find_tool("demo-tool").releases), 2)
+
+            # 2. Second fetch inside TTL uses disk cache with zero network requests
+            with patch("urllib.request.urlopen", side_effect=AssertionError("Should not hit network")) as mock_open:
+                res2 = client.fetch_catalog()
+                self.assertIsNotNone(res2.manifest)
+                self.assertTrue(res2.from_cache)
+                self.assertFalse(res2.is_stale)
+                self.assertEqual(mock_open.call_count, 0)
+
+            # 3. Force refresh sends If-None-Match & If-Modified-Since and handles 304 Not Modified
+            captured_headers: dict[str, str] = {}
+
+            def _fake_304(req, timeout=15):
+                captured_headers.update({k.lower(): v for k, v in req.header_items()})
+                raise urllib.error.HTTPError(
+                    req.full_url, 304, "Not Modified", {"ETag": '"etag-1"'}, io.BytesIO(b"")
+                )
+
+            with patch("urllib.request.urlopen", side_effect=_fake_304):
+                res3 = client.fetch_catalog(force_refresh=True)
+                self.assertTrue(res3.not_modified)
+                self.assertTrue(res3.from_cache)
+                self.assertFalse(res3.is_stale)
+                self.assertEqual(captured_headers.get("if-none-match"), '"etag-1"')
+                self.assertIn("if-modified-since", captured_headers)
+
+            # 4. Offline error returns stale cache with warning instead of raising
+            with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
+                res4 = client.fetch_catalog(force_refresh=True)
+                self.assertIsNotNone(res4.manifest)
+                self.assertTrue(res4.from_cache)
+                self.assertTrue(res4.is_stale)
+                self.assertIn("кэша", res4.warning.lower())
+
+            # 5. download_verified checks SHA-256 strictly and supports local file://
+            src_file = Path(tmp) / "artifact.bin"
+            src_file.write_bytes(sample_bytes)
+            dst_ok = Path(tmp) / "out_ok.bin"
+            got_sha = client.download_verified(src_file.as_uri(), dst_ok, expected_sha256=sample_sha)
+            self.assertEqual(got_sha, sample_sha)
+            self.assertEqual(dst_ok.read_bytes(), sample_bytes)
+
+            with self.assertRaises(ValueError):
+                client.download_verified(src_file.as_uri(), Path(tmp) / "out_no_sha.bin", expected_sha256="")
+
+            with self.assertRaises(RuntimeError):
+                client.download_verified(src_file.as_uri(), Path(tmp) / "out_bad.bin", expected_sha256="0" * 64)
+
+            # 6. GitHub-hosted catalog URL returning HTTP 404 falls back to releases.atom & caches it
+            gh_url = "https://raw.githubusercontent.com/bronza10a/unified-tool-launcher/gh-pages/catalog.json"
+            gh_client = CatalogClient(catalog_url=gh_url, cache_dir=cache_dir / "gh_404", ttl_minutes=20)
+            atom_sha = "d" * 64
+            atom_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <entry>
+                <id>tag:github.com,2008:Repository/1/v2.1.0</id>
+                <updated>2026-12-29T18:00:00Z</updated>
+                <link rel="alternate" type="text/html" href="https://github.com/bronza10a/unified-tool-launcher/releases/tag/v2.1.0"/>
+                <title>v2.1.0</title>
+                <content type="html">&lt;pre&gt;{atom_sha}  UnifiedToolLauncher.exe&lt;/pre&gt;</content>
+              </entry>
+              <entry>
+                <id>tag:github.com,2008:Repository/1/tool-net-helper-v1.0.0</id>
+                <updated>2026-12-20T12:00:00Z</updated>
+                <link rel="alternate" type="text/html" href="https://github.com/bronza10a/unified-tool-launcher/releases/tag/tool-net-helper-v1.0.0"/>
+                <title>tool-net-helper-v1.0.0</title>
+                <content type="html">&lt;p&gt;Initial tool&lt;/p&gt;</content>
+              </entry>
+            </feed>
+            """.encode("utf-8")
+            requested_urls: list[str] = []
+
+            def _fake_404_then_atom(req, timeout=15):
+                requested_urls.append(req.full_url)
+                self.assertNotIn("api.github.com", req.full_url)
+                if req.full_url == gh_url:
+                    raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+                if req.full_url.endswith("/releases.atom"):
+                    return _FakeResp(atom_xml, {})
+                raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+            with patch("urllib.request.urlopen", side_effect=_fake_404_then_atom):
+                res_boot = gh_client.fetch_catalog()
+                self.assertIsNotNone(res_boot.manifest)
+                self.assertEqual(res_boot.error, "")
+                self.assertFalse(res_boot.is_stale)
+                self.assertEqual(len(res_boot.manifest.launcher), 1)
+                self.assertEqual(res_boot.manifest.launcher[0].version, "v2.1.0")
+                self.assertEqual(res_boot.manifest.launcher[0].sha256, atom_sha)
+                self.assertEqual(len(res_boot.manifest.tools), 1)
+                self.assertEqual(res_boot.manifest.tools[0].id, "net-helper")
+                self.assertEqual(requested_urls[0], gh_url)
+                self.assertTrue(requested_urls[1].endswith("/releases.atom"))
+
+            # Subsequent call inside TTL uses cached bootstrapped manifest
+            with patch("urllib.request.urlopen", side_effect=AssertionError("Should use TTL cache")):
+                res_boot_cached = gh_client.fetch_catalog()
+                self.assertTrue(res_boot_cached.from_cache)
+                self.assertEqual(res_boot_cached.manifest.launcher[0].version, "v2.1.0")
+
+    def test_atom_feed_direct_url_and_local_package(self) -> None:
+        import zipfile
+        from src.github_client import (
+            is_direct_download_url,
+            make_direct_url_release,
+            parse_expanded_assets_html,
+            parse_releases_atom,
+        )
+        from src.github_updater import install_local_package
+
+        atom_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <title>Release notes</title>
+          <entry>
+            <id>tag:github.com,2008:Repository/1/v2.0.0-rc.1</id>
+            <updated>2026-12-28T10:00:00Z</updated>
+            <link rel="alternate" type="text/html" href="https://github.com/acme/tool/releases/tag/v2.0.0-rc.1"/>
+            <title>v2.0.0-rc.1</title>
+            <content type="html">&lt;p&gt;Beta notes&lt;/p&gt;</content>
+          </entry>
+          <entry>
+            <id>tag:github.com,2008:Repository/1/v1.5.0</id>
+            <updated>2026-12-15T10:00:00Z</updated>
+            <link rel="alternate" type="text/html" href="https://github.com/acme/tool/releases/tag/v1.5.0"/>
+            <title>Release 1.5.0</title>
+            <content type="html">&lt;p&gt;Stable notes&lt;/p&gt;</content>
+          </entry>
+        </feed>
+        """
+        rels = parse_releases_atom(atom_xml, "acme", "tool")
+        self.assertEqual(len(rels), 2)
+        self.assertTrue(rels[0].prerelease)
+        self.assertEqual(rels[0].tag_name, "v2.0.0-rc.1")
+        self.assertFalse(rels[1].prerelease)
+        self.assertTrue(rels[1].is_latest)
+        self.assertEqual(rels[1].tag_name, "v1.5.0")
+        self.assertIn("archive/refs/tags/v1.5.0.zip", rels[1].zipball_url)
+
+        fake_sha = "f" * 64
+        assets_html = f'''
+        <li>
+          <a href="/acme/tool/releases/download/v1.5.0/tool-win64.zip">tool-win64.zip</a>
+          <span>sha256:{fake_sha}</span>
+        </li>
+        '''
+        assets = parse_expanded_assets_html(assets_html, "acme", "tool")
+        self.assertEqual(len(assets), 1)
+        self.assertEqual(assets[0].name, "tool-win64.zip")
+        self.assertEqual(assets[0].sha256, fake_sha)
+
+        self.assertTrue(is_direct_download_url("https://example.com/files/app.zip"))
+        self.assertTrue(is_direct_download_url("https://example.com/files/App.EXE?dl=1"))
+        self.assertFalse(is_direct_download_url("https://github.com/acme/tool"))
+        drel, dasset = make_direct_url_release("https://github.com/acme/tool/releases/download/v1.5.0/app-win64.zip")
+        self.assertEqual(drel.tag_name, "v1.5.0")
+        self.assertEqual(dasset.name, "app-win64.zip")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "pkg.zip"
+            with zipfile.ZipFile(pkg, "w") as zf:
+                zf.writestr("inner/run.bat", b"@echo ok\n")
+            cur = install_local_package("local_t1", pkg, apps_dir=root / "apps")
+            self.assertTrue((cur / "run.bat").is_file())
+
+    def test_update_catalog_script_preserves_history(self) -> None:
+        import hashlib
+        from scripts.update_catalog import compute_sha256, update_catalog_data
+
+        with tempfile.TemporaryDirectory() as tmp:
+            art = Path(tmp) / "app.exe"
+            art.write_bytes(b"binary-data-123")
+            sha, size = compute_sha256(art)
+            self.assertEqual(sha, hashlib.sha256(b"binary-data-123").hexdigest())
+            self.assertEqual(size, len(b"binary-data-123"))
+
+            cat: dict = {"schema_version": 1, "generated_at": "", "launcher": [], "tools": []}
+            update_catalog_data(cat, kind="launcher", version="2.0.0", url="https://e/2.0.0.exe", sha256=sha, size=size)
+            update_catalog_data(cat, kind="launcher", version="2.1.0", url="https://e/2.1.0.exe", sha256="a" * 64)
+            self.assertEqual([r["version"] for r in cat["launcher"]], ["2.1.0", "2.0.0"])
+
+            update_catalog_data(
+                cat,
+                kind="tool",
+                tool_id="my-tool",
+                tool_name="My Tool",
+                version="1.0.0",
+                url="https://e/t1.zip",
+                sha256=sha,
+                archive_type="zip",
+            )
+            update_catalog_data(
+                cat,
+                kind="tool",
+                tool_id="my-tool",
+                version="1.1.0",
+                url="https://e/t2.zip",
+                sha256="c" * 64,
+                archive_type="zip",
+            )
+            self.assertEqual([r["version"] for r in cat["tools"][0]["releases"]], ["1.1.0", "1.0.0"])
+
+    def test_no_rest_api_or_token_in_src(self) -> None:
+        src_root = Path(__file__).resolve().parent.parent / "src"
+        offenders: list[str] = []
+        for py_file in src_root.rglob("*.py"):
+            content = py_file.read_text(encoding="utf-8", errors="ignore")
+            for forbidden in ("api.github.com", "github_token"):
+                if forbidden in content:
+                    offenders.append(f"{py_file.name}: {forbidden}")
+        self.assertEqual(offenders, [], f"Forbidden REST API / token references found: {offenders}")
 
     def test_install_update_preserve_paths_stop_and_rollback(self) -> None:
         import hashlib

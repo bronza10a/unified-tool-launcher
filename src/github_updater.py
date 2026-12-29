@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .github_client import (
     GitHubAsset,
@@ -23,6 +24,7 @@ from .paths import get_apps_dir
 
 _BACKUP_META = "backup_meta.json"
 _MAX_BACKUPS = 1
+_SHA256_FULL_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def sanitize_segment(value: str) -> str:
@@ -196,11 +198,58 @@ def _find_latest_backup(managed_dir: Path) -> Path | None:
     return candidates[0]
 
 
+def get_rollback_backup_info(tool: ToolItem, apps_dir: Path | None = None) -> dict[str, str] | None:
+    if not tool.is_online_managed and not tool.install_root:
+        return None
+    managed = Path(tool.install_root) if tool.install_root else get_tool_managed_dir(tool.id, apps_dir)
+    backup = _find_latest_backup(managed)
+    if backup is None:
+        return None
+    version = ""
+    created_at = ""
+    meta_file = backup / _BACKUP_META
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            version = str(meta.get("version") or "").strip()
+            created_at = str(meta.get("created_at") or "").strip()
+        except Exception:
+            pass
+    return {"path": str(backup), "version": version, "created_at": created_at}
+
+
 def has_rollback_backup(tool: ToolItem, apps_dir: Path | None = None) -> bool:
-    if tool.source_type != "github_releases":
+    if not tool.is_online_managed and not tool.install_root:
         return False
     managed = Path(tool.install_root) if tool.install_root else get_tool_managed_dir(tool.id, apps_dir)
     return _find_latest_backup(managed) is not None
+
+
+def install_local_package(
+    tool_id: str,
+    source_path: Path,
+    apps_dir: Path | None = None,
+) -> Path:
+    """Install a local .zip archive, single .exe/file, or directory into managed apps/<tool_id>/current/."""
+    src = Path(source_path)
+    if not src.exists():
+        raise RuntimeError(f"Выбранный файл или папка не найдены: {src}")
+    managed = get_tool_managed_dir(tool_id, apps_dir)
+    managed.mkdir(parents=True, exist_ok=True)
+    current = managed / "current"
+
+    with tempfile.TemporaryDirectory(prefix="utl_local_pkg_") as tmp_dir:
+        stage_dir = Path(tmp_dir) / "extracted"
+        if src.is_dir():
+            shutil.copytree(src, stage_dir, dirs_exist_ok=True)
+        else:
+            extract_archive_safe(src, stage_dir)
+        if current.exists():
+            _remove_dir_contents_safe(current)
+        shutil.move(str(stage_dir), str(current))
+
+    _cleanup_legacy_dirs(managed)
+    return current
 
 
 def _remap_tool_path(old_path: str, old_root: Path, new_root: Path) -> str:
@@ -228,7 +277,10 @@ def install_github_release(
     apps_dir: Path | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    require_sha256: bool = False,
 ) -> tuple[Path, str]:
+    if require_sha256 and not _SHA256_FULL_RE.fullmatch(str(asset.sha256 or "").strip()):
+        raise RuntimeError("В манифесте отсутствует корректный SHA-256 для проверки файла.")
     managed = get_tool_managed_dir(tool_id, apps_dir)
     managed.mkdir(parents=True, exist_ok=True)
     current = managed / "current"
@@ -266,7 +318,10 @@ def update_github_tool(
     apps_dir: Path | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    require_sha256: bool = False,
 ) -> tuple[bool, str]:
+    if require_sha256 and not _SHA256_FULL_RE.fullmatch(str(asset.sha256 or "").strip()):
+        return False, "В манифесте отсутствует корректный SHA-256 для проверки файла."
     managed = Path(tool.install_root) if tool.install_root else get_tool_managed_dir(tool.id, apps_dir)
     managed.mkdir(parents=True, exist_ok=True)
     current = managed / "current"
@@ -333,10 +388,16 @@ def update_github_tool(
         if tool.entry_path and tool.entry_path not in tool.available_scripts:
             tool.available_scripts.insert(0, tool.entry_path)
 
+        from .self_updater import is_newer_launcher_version
+
+        is_downgrade = bool(old_version) and is_newer_launcher_version(old_version, release.tag_name)
         tool.install_root = str(managed)
         tool.installed_version = release.tag_name
         tool.asset_name = asset.name
         tool.last_checked_at = datetime.now(timezone.utc).isoformat()
+        if is_downgrade:
+            # Keep intentional rollback pinned instead of auto-updating right back
+            tool.auto_update = False
         if tool.latest_available_version == release.tag_name:
             tool.latest_available_version = ""
         return True, f"Установлена версия {release.tag_name}."
@@ -387,7 +448,11 @@ def rollback_github_tool(
         if tool.entry_path:
             tool.entry_path = _remap_tool_path(tool.entry_path, current, current)
             tool.working_dir = str(Path(tool.entry_path).parent)
-        tool.installed_version = prev_version or tool.installed_version
+        restored_ver = prev_version or tool.installed_version
+        tool.installed_version = restored_ver
+        tool.auto_update = False
+        if tool.latest_available_version == restored_ver:
+            tool.latest_available_version = ""
         return True, tool.installed_version, f"Выполнен откат к версии {tool.installed_version or 'предыдущая'}."
     except Exception as exc:
         return False, "", str(exc)
@@ -397,11 +462,51 @@ def _normalize_ver_tag(ver: str) -> str:
     return str(ver or "").strip().lstrip("vV").strip()
 
 
-def check_tool_update(tool: ToolItem, client: GitHubClient) -> tuple[bool, GitHubRelease | None, str]:
-    if tool.source_type != "github_releases" or not tool.repo_url:
+def check_tool_update(
+    tool: ToolItem,
+    client: GitHubClient,
+    catalog_manifest: Any = None,
+) -> tuple[bool, GitHubRelease | None, str]:
+    if not tool.is_online_managed:
         return False, None, ""
+
+    from .self_updater import is_newer_launcher_version
+
+    # 1. Prefer static catalog.json manifest when provided
+    if catalog_manifest is not None:
+        entry = catalog_manifest.find_tool(tool.catalog_tool_id or tool.id, tool.repo_url)
+        if entry is not None:
+            tool.last_checked_at = datetime.now(timezone.utc).isoformat()
+            eligible = [
+                r for r in entry.releases if tool.channel == "prerelease" or r.channel != "prerelease"
+            ]
+            if not eligible:
+                eligible = list(entry.releases)
+            if not eligible:
+                tool.latest_available_version = ""
+                return False, None, ""
+            latest = eligible[0]
+            if not tool.installed_version:
+                newer = True
+            elif any(ch.isdigit() for ch in latest.version) or any(ch.isdigit() for ch in tool.installed_version):
+                newer = is_newer_launcher_version(latest.version, tool.installed_version)
+            else:
+                newer = _normalize_ver_tag(latest.version) != _normalize_ver_tag(tool.installed_version)
+            if newer:
+                tool.latest_available_version = latest.version
+                return True, latest.to_github_release(), latest.version
+            tool.latest_available_version = ""
+            return False, None, ""
+        if tool.source_type == "catalog":
+            tool.last_checked_at = datetime.now(timezone.utc).isoformat()
+            return False, None, ""
+
+    if tool.source_type == "catalog" or not tool.repo_url:
+        return False, None, ""
+
+    # 2. Fallback for third-party GitHub repos: token-free releases.atom / tags.atom
     owner, repo = parse_github_repo_url(tool.repo_url)
-    releases, new_etag, not_modified = client.fetch_releases(owner, repo, etag=tool.etag)
+    releases, new_etag, not_modified = client.fetch_releases_atom(owner, repo, etag=tool.etag)
     tool.last_checked_at = datetime.now(timezone.utc).isoformat()
     if new_etag:
         tool.etag = new_etag
@@ -413,6 +518,7 @@ def check_tool_update(tool: ToolItem, client: GitHubClient) -> tuple[bool, GitHu
         eligible = releases
     latest = eligible[0]
     if latest.tag_name and _normalize_ver_tag(latest.tag_name) != _normalize_ver_tag(tool.installed_version):
+        client.enrich_release_assets(owner, repo, latest)
         tool.latest_available_version = latest.tag_name
         return True, latest, latest.tag_name
     tool.latest_available_version = ""

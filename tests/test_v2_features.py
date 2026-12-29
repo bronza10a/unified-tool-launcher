@@ -668,5 +668,67 @@ class TestV2CoreAndStability(unittest.TestCase):
             self.assertTrue(bool(err_bad))
 
 
+        # Check launcher catalog updater + offline backup staging
+        import json
+
+        from src.catalog_client import CatalogClient, CatalogLauncherRelease
+        from src.self_updater import (
+            check_launcher_catalog_update,
+            download_launcher_catalog_release,
+            get_launcher_backup_info,
+            stage_current_launcher_backup,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cat_file = Path(tmp) / "catalog.json"
+            cat_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "launcher": [
+                            {
+                                "version": "2.1.0",
+                                "channel": "stable",
+                                "date": "2026-12-29T00:00:00Z",
+                                "url": real_exe.as_uri(),
+                                "sha256": real_sha,
+                                "notes": "New version",
+                            },
+                            {
+                                "version": "1.9.0",
+                                "channel": "stable",
+                                "date": "2026-11-01T00:00:00Z",
+                                "url": real_exe.as_uri(),
+                                "sha256": real_sha,
+                                "notes": "Older version for rollback",
+                            },
+                        ],
+                        "tools": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cat_client = CatalogClient(catalog_url=cat_file.as_uri(), cache_dir=Path(tmp) / "cache", ttl_minutes=20)
+            cat_res = check_launcher_catalog_update(cat_client, current_version="2.0.0")
+            self.assertTrue(cat_res.update_available)
+            self.assertEqual(cat_res.latest_version, "2.1.0")
+            self.assertEqual(len(cat_res.all_releases), 2)
+
+            old_rel = CatalogLauncherRelease(version="1.9.0", url=real_exe.as_uri(), sha256=real_sha)
+            ok_cat, out_cat, info_cat, err_cat = download_launcher_catalog_release(
+                old_rel, cat_client, dest_dir=Path(tmp) / "dl"
+            )
+            self.assertTrue(ok_cat, err_cat)
+            self.assertIsNotNone(out_cat)
+            self.assertTrue(info_cat.pe_valid)
+            self.assertEqual(info_cat.sha256, real_sha)
+
+            bak_path = stage_current_launcher_backup(exe_path=real_exe, version="2.0.0", data_dir=Path(tmp) / "data")
+            self.assertIsNotNone(bak_path)
+            binfo = get_launcher_backup_info(data_dir=Path(tmp) / "data")
+            self.assertIsNotNone(binfo)
+            self.assertEqual(binfo["version"], "2.0.0")
+
+
 if __name__ == "__main__":
     unittest.main()

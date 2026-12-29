@@ -344,11 +344,13 @@ class EditToolDialog(QDialog):
         self.gh_channel_combo: QComboBox | None = None
         self.gh_preserve_edit: QLineEdit | None = None
         self.chk_gh_auto: QCheckBox | None = None
-        if tool.source_type == "github_releases":
-            repo_lbl = QLabel(f"{tool.repo_url}  (установлена: {tool.installed_version or '—'})")
+        if tool.is_online_managed:
+            src_title = "Каталог" if tool.source_type == "catalog" else "GitHub"
+            ref_txt = tool.catalog_tool_id or tool.repo_url or "—"
+            repo_lbl = QLabel(f"{ref_txt}  (установлена: {tool.installed_version or '—'})")
             repo_lbl.setWordWrap(True)
             repo_lbl.setObjectName("ToolMeta")
-            form.addRow("GitHub:", repo_lbl)
+            form.addRow(f"{src_title}:", repo_lbl)
 
             self.gh_channel_combo = QComboBox()
             self.gh_channel_combo.addItem("Стабильные (stable)", "stable")
@@ -360,7 +362,7 @@ class EditToolDialog(QDialog):
             self.gh_preserve_edit.setPlaceholderText("lists, config.ini, user.bat")
             form.addRow("Сохранять пути:", self.gh_preserve_edit)
 
-            self.chk_gh_auto = QCheckBox("Автообновление с GitHub")
+            self.chk_gh_auto = QCheckBox("Автообновление")
             self.chk_gh_auto.setChecked(tool.auto_update)
             form.addRow("", self.chk_gh_auto)
 

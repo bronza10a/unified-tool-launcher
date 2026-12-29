@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from src.catalog_client import DEFAULT_CATALOG_URL
 from src.hotkey_manager import HOTKEY_PRESETS
 from src.i18n import build_problem_report_zip, set_language, tr
 from src.logger import set_log_level
@@ -49,6 +50,7 @@ from src.self_updater import (
     LAUNCHER_GITHUB_REPO,
     LAUNCHER_GITHUB_REPO_URL,
     get_current_exe_backup_path,
+    get_launcher_backup_info,
     inspect_update_binary,
     launch_offline_self_update,
 )
@@ -139,6 +141,7 @@ class SettingsView(QWidget):
     disabled_sections_changed = pyqtSignal(list)
     check_launcher_update_requested = pyqtSignal()
     install_launcher_update_requested = pyqtSignal()
+    install_selected_launcher_version_requested = pyqtSignal(object)  # CatalogLauncherRelease
     _bg_result = pyqtSignal(str, bool, str)  # kind, ok, message
     _update_inspected = pyqtSignal(object)   # UpdateBinaryInfo
 
@@ -153,6 +156,7 @@ class SettingsView(QWidget):
         self._section_switches: dict[str, ToggleSwitch] = {}
         self._section_desc_labels: dict[str, QLabel] = {}
         self._all_switches: list[ToggleSwitch] = []
+        self._launcher_catalog_releases: list[object] = []
         self._current_section = "appearance"
 
         self._theme_timer = QTimer(self)
@@ -600,10 +604,16 @@ class SettingsView(QWidget):
         self._all_switches.append(self.chk_launcher_update_on_start)
         gsl.addWidget(self.chk_launcher_update_on_start)
 
-        self.launcher_upd_status_lbl = QLabel("Нажмите «Проверить обновления», чтобы проверить последний релиз на GitHub.")
+        self.launcher_upd_status_lbl = QLabel("Нажмите «Проверить обновления», чтобы загрузить catalog.json.")
         self.launcher_upd_status_lbl.setObjectName("ToolMeta")
         self.launcher_upd_status_lbl.setWordWrap(True)
         gsl.addWidget(self.launcher_upd_status_lbl)
+
+        self.launcher_cache_badge_lbl = QLabel("")
+        self.launcher_cache_badge_lbl.setObjectName("ToolMeta")
+        self.launcher_cache_badge_lbl.setWordWrap(True)
+        self.launcher_cache_badge_lbl.hide()
+        gsl.addWidget(self.launcher_cache_badge_lbl)
 
         self.launcher_upd_notes_lbl = QLabel("")
         self.launcher_upd_notes_lbl.setObjectName("ToolMeta")
@@ -640,6 +650,37 @@ class SettingsView(QWidget):
         gs_row.addWidget(self.btn_open_launcher_github)
         gs_row.addStretch(1)
         gsl.addLayout(gs_row)
+
+        ver_div = QFrame()
+        ver_div.setObjectName("SidebarDivider")
+        ver_div.setFixedHeight(1)
+        gsl.addWidget(ver_div)
+
+        ver_lbl = QLabel("Выбор версии и откат (из catalog.json):")
+        ver_lbl.setObjectName("ToolMeta")
+        gsl.addWidget(ver_lbl)
+
+        ver_row = QHBoxLayout()
+        ver_row.setSpacing(8)
+        self.launcher_channel_combo = QComboBox()
+        self.launcher_channel_combo.setMinimumWidth(170)
+        self.launcher_channel_combo.addItem("Стабильные (stable)", "stable")
+        self.launcher_channel_combo.addItem("Все (вкл. pre-release)", "prerelease")
+        self.launcher_channel_combo.currentIndexChanged.connect(self._populate_launcher_version_combo)
+
+        self.launcher_version_combo = QComboBox()
+        self.launcher_version_combo.setMinimumWidth(260)
+        self.launcher_version_combo.currentIndexChanged.connect(self._on_launcher_version_selected)
+
+        self.btn_install_selected_launcher_ver = QPushButton("Установить выбранную")
+        self.btn_install_selected_launcher_ver.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_install_selected_launcher_ver.setEnabled(False)
+        self.btn_install_selected_launcher_ver.clicked.connect(self._on_install_selected_launcher_ver)
+
+        ver_row.addWidget(self.launcher_channel_combo)
+        ver_row.addWidget(self.launcher_version_combo, 1)
+        ver_row.addWidget(self.btn_install_selected_launcher_ver)
+        gsl.addLayout(ver_row)
         upd_page_l.addWidget(gh_self_card)
 
         upd_card = QFrame()
@@ -647,12 +688,12 @@ class SettingsView(QWidget):
         ul = QVBoxLayout(upd_card)
         ul.setContentsMargins(18, 14, 18, 16)
         ul.setSpacing(8)
-        u_lbl = QLabel(f"Локальное офлайн-обновление (.exe) и откат")
+        u_lbl = QLabel("Локальное офлайн-обновление (.exe) и быстрый откат")
         u_lbl.setObjectName("SectionTitle")
         ul.addWidget(u_lbl)
         u_hint = QLabel(
             "Обновление самого UnifiedToolLauncher.exe из локального файла с проверкой PE-версии и SHA-256. "
-            "Предыдущий .exe сохраняется как .bak для отката."
+            "Предыдущий .exe сохраняется локально (data\\backups\\launcher_prev и .bak) для офлайн-отката."
         )
         u_hint.setObjectName("ToolMeta")
         u_hint.setWordWrap(True)
@@ -662,9 +703,9 @@ class SettingsView(QWidget):
         u_row.setSpacing(8)
         self.btn_self_update = QPushButton("Обновить из файла (.exe)...")
         self.btn_self_update.clicked.connect(self._pick_self_update_exe)
-        self.btn_self_rollback = QPushButton("Откатить из .bak")
-        self.btn_self_rollback.setEnabled(get_current_exe_backup_path() is not None)
+        self.btn_self_rollback = QPushButton("Откатить из бэкапа")
         self.btn_self_rollback.clicked.connect(self._rollback_self_update)
+        self.refresh_launcher_backup_state()
         u_row.addWidget(self.btn_self_update)
         u_row.addWidget(self.btn_self_rollback)
         u_row.addStretch(1)
@@ -676,28 +717,45 @@ class SettingsView(QWidget):
         gtl = QVBoxLayout(gh_tools_card)
         gtl.setContentsMargins(18, 14, 18, 16)
         gtl.setSpacing(10)
-        gt_lbl = QLabel("GitHub API и обновления карточек инструментов")
+        gt_lbl = QLabel("Статический каталог catalog.json и кэш")
         gt_lbl.setObjectName("SectionTitle")
         gtl.addWidget(gt_lbl)
 
-        gh_row = QHBoxLayout()
-        gh_row.addWidget(QLabel("GitHub Token (read-only):"))
-        self.gh_token_edit = QLineEdit(settings.github_token)
-        self.gh_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.gh_token_edit.setPlaceholderText("Необязательно — повышает лимит GitHub API")
-        self.gh_token_edit.editingFinished.connect(self._on_system_changed)
-        gh_row.addWidget(self.gh_token_edit, 1)
-        gtl.addLayout(gh_row)
+        cat_url_row = QHBoxLayout()
+        cat_url_row.addWidget(QLabel("URL манифеста:"))
+        self.catalog_url_edit = QLineEdit(settings.catalog_url)
+        self.catalog_url_edit.setPlaceholderText(DEFAULT_CATALOG_URL)
+        self.catalog_url_edit.editingFinished.connect(self._on_system_changed)
+        self.btn_reset_catalog_url = QPushButton("По умолчанию")
+        self.btn_reset_catalog_url.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_catalog_url.clicked.connect(self._reset_catalog_url)
+        cat_url_row.addWidget(self.catalog_url_edit, 1)
+        cat_url_row.addWidget(self.btn_reset_catalog_url)
+        gtl.addLayout(cat_url_row)
 
         gh_hint = QLabel(
-            "Токен используется одновременно для проверки обновлений лаунчера и для карточек инструментов из GitHub."
+            "Обновления лаунчера и утилит из вашего репозитория загружаются из статического catalog.json "
+            "с проверкой SHA-256 — без токенов и без лимитов GitHub REST API."
         )
         gh_hint.setObjectName("ToolMeta")
         gh_hint.setWordWrap(True)
         gtl.addWidget(gh_hint)
 
+        ttl_row = QHBoxLayout()
+        ttl_row.addWidget(QLabel("TTL локального кэша (ETag / If-Modified-Since):"))
+        self.catalog_ttl_spin = QSpinBox()
+        self.catalog_ttl_spin.setMinimumWidth(128)
+        self.catalog_ttl_spin.setRange(15, 30)
+        self.catalog_ttl_spin.setSingleStep(5)
+        self.catalog_ttl_spin.setSuffix(" мин")
+        self.catalog_ttl_spin.setValue(max(15, min(30, int(settings.catalog_cache_ttl_min or 20))))
+        self.catalog_ttl_spin.valueChanged.connect(self._on_system_changed)
+        ttl_row.addWidget(self.catalog_ttl_spin)
+        ttl_row.addStretch(1)
+        gtl.addLayout(ttl_row)
+
         gh_int_row = QHBoxLayout()
-        gh_int_row.addWidget(QLabel("Проверка обновлений карточек GitHub:"))
+        gh_int_row.addWidget(QLabel("Автопроверка обновлений:"))
         self.gh_interval_spin = QSpinBox()
         self.gh_interval_spin.setMinimumWidth(128)
         self.gh_interval_spin.setRange(0, 1440)
@@ -830,6 +888,71 @@ class SettingsView(QWidget):
         self.sync_disabled_sections(ordered)
         self.disabled_sections_changed.emit(list(ordered))
 
+    def refresh_launcher_backup_state(self) -> None:
+        info = get_launcher_backup_info()
+        if info is not None:
+            ver = str(info.get("version") or "").strip()
+            self.btn_self_rollback.setText(f"Откатить офлайн (v{ver.lstrip('vV')})" if ver else "Откатить из бэкапа")
+            self.btn_self_rollback.setEnabled(True)
+        else:
+            self.btn_self_rollback.setText("Откатить из бэкапа")
+            self.btn_self_rollback.setEnabled(False)
+
+    def _reset_catalog_url(self) -> None:
+        self.catalog_url_edit.setText(DEFAULT_CATALOG_URL)
+        self._on_system_changed()
+
+    def _populate_launcher_version_combo(self) -> None:
+        ch = str(self.launcher_channel_combo.currentData() or "stable")
+        eligible = [
+            r
+            for r in self._launcher_catalog_releases
+            if ch == "prerelease" or str(getattr(r, "channel", "stable")) != "prerelease"
+        ]
+        if not eligible:
+            eligible = list(self._launcher_catalog_releases)
+        self.launcher_version_combo.blockSignals(True)
+        self.launcher_version_combo.clear()
+        cur_norm = APP_VERSION.lstrip("vV").strip()
+        for r in eligible:
+            ver = str(getattr(r, "version", "") or "").strip()
+            label = str(getattr(r, "display_label", "") or ver)
+            if ver.lstrip("vV").strip() == cur_norm:
+                label += " (текущая)"
+            self.launcher_version_combo.addItem(label, r)
+        self.launcher_version_combo.blockSignals(False)
+        self._on_launcher_version_selected()
+
+    def _on_launcher_version_selected(self) -> None:
+        rel = self.launcher_version_combo.currentData()
+        if rel is None:
+            self.btn_install_selected_launcher_ver.setEnabled(False)
+            return
+        self.btn_install_selected_launcher_ver.setEnabled(bool(str(getattr(rel, "url", "") or "").strip()))
+        ver = str(getattr(rel, "version", "") or "").strip()
+        ch = str(getattr(rel, "channel", "stable") or "stable")
+        dt = str(getattr(rel, "date", "") or "")[:10]
+        sha = str(getattr(rel, "sha256", "") or "")
+        notes = str(getattr(rel, "notes", "") or "").strip()
+        meta_parts = [f"v{ver.lstrip('vV')}", ch]
+        if dt:
+            meta_parts.append(dt)
+        if sha:
+            meta_parts.append(f"SHA-256: {sha[:12]}…")
+        text = " · ".join(meta_parts)
+        if notes:
+            snippet = "\n".join(notes.splitlines()[:5]).strip()
+            if len(snippet) > 400:
+                snippet = snippet[:397] + "…"
+            text += f"\n{snippet}"
+        self.launcher_upd_notes_lbl.setText(text)
+        self.launcher_upd_notes_lbl.show()
+
+    def _on_install_selected_launcher_ver(self) -> None:
+        rel = self.launcher_version_combo.currentData()
+        if rel is not None:
+            self.install_selected_launcher_version_requested.emit(rel)
+
     def set_launcher_update_state(
         self,
         state: str,
@@ -838,6 +961,28 @@ class SettingsView(QWidget):
         progress: int = -1,
     ) -> None:
         self.launcher_upd_status_lbl.setText(message)
+        if result is not None:
+            all_rels = list(getattr(result, "all_releases", None) or [])
+            if all_rels:
+                self._launcher_catalog_releases = all_rels
+                self._populate_launcher_version_combo()
+            is_stale = bool(getattr(result, "is_stale_cache", False))
+            from_cache = bool(getattr(result, "from_cache", False))
+            warning = str(getattr(result, "cache_warning", "") or "").strip()
+            fetched_iso = str(getattr(result, "fetched_at_iso", "") or "").replace("T", " ")[:16]
+            if is_stale and warning:
+                self.launcher_cache_badge_lbl.setText(f"⚠ {warning}")
+                self.launcher_cache_badge_lbl.show()
+            elif from_cache and fetched_iso:
+                self.launcher_cache_badge_lbl.setText(f"Источник: локальный кэш (обновлён {fetched_iso} UTC).")
+                self.launcher_cache_badge_lbl.show()
+            else:
+                self.launcher_cache_badge_lbl.hide()
+        elif state == "checking":
+            self.launcher_cache_badge_lbl.hide()
+
+        self.refresh_launcher_backup_state()
+
         if state == "checking":
             self.btn_check_launcher_update.setEnabled(False)
             self.btn_check_launcher_update.setText("⟳ Проверка…")
@@ -864,14 +1009,15 @@ class SettingsView(QWidget):
                     snippet = snippet[:417] + "…"
                 self.launcher_upd_notes_lbl.setText(snippet)
                 self.launcher_upd_notes_lbl.show()
-            else:
+            elif not self._launcher_catalog_releases:
                 self.launcher_upd_notes_lbl.hide()
         elif state == "up_to_date":
             self.btn_check_launcher_update.setEnabled(True)
             self.btn_check_launcher_update.setText(f"↻ {tr('settings.check_launcher_update')}")
             self.btn_install_launcher_update.hide()
             self.launcher_upd_progress.hide()
-            self.launcher_upd_notes_lbl.hide()
+            if not self._launcher_catalog_releases:
+                self.launcher_upd_notes_lbl.hide()
         elif state == "error":
             self.btn_check_launcher_update.setEnabled(True)
             self.btn_check_launcher_update.setText(f"↻ {tr('settings.check_launcher_update')}")
@@ -882,7 +1028,8 @@ class SettingsView(QWidget):
             self.btn_check_launcher_update.setText(f"↻ {tr('settings.check_launcher_update')}")
             self.btn_install_launcher_update.hide()
             self.launcher_upd_progress.hide()
-            self.launcher_upd_notes_lbl.hide()
+            if not self._launcher_catalog_releases:
+                self.launcher_upd_notes_lbl.hide()
 
     def _resolve_active_theme(self) -> ThemeConfig:
         base = self._engine.get_theme(self._settings.active_theme_id)
@@ -1108,7 +1255,8 @@ class SettingsView(QWidget):
         self._settings.minimize_to_tray_on_close = self.chk_close_tray.isChecked()
         self._settings.start_minimized_to_tray = self.chk_start_tray.isChecked()
         self._settings.poll_interval_ms = self.poll_spin.value()
-        self._settings.github_token = self.gh_token_edit.text().strip()
+        self._settings.catalog_url = self.catalog_url_edit.text().strip() or DEFAULT_CATALOG_URL
+        self._settings.catalog_cache_ttl_min = self.catalog_ttl_spin.value()
         self._settings.github_check_interval_min = self.gh_interval_spin.value()
         self._settings.log_level = str(self.log_level_combo.currentData() or "INFO")
         self._settings.notify_on_complete = self.chk_notify_complete.isChecked()

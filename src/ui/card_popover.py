@@ -226,7 +226,7 @@ class CardDropdownPopover(QWidget):
         gh_btns.addWidget(self.btn_gh_rollback)
         gh_layout.addLayout(gh_btns)
 
-        self.chk_gh_auto = QCheckBox("Автообновление с GitHub")
+        self.chk_gh_auto = QCheckBox("Автообновление")
         self.chk_gh_auto.setStyleSheet("padding: 2px 6px; font-size: 12px;")
         self.chk_gh_auto.toggled.connect(self._on_gh_auto_toggled)
         gh_layout.addWidget(self.chk_gh_auto)
@@ -289,6 +289,7 @@ class CardDropdownPopover(QWidget):
         anchor_widget: QWidget,
         process_count: int = 0,
         has_rollback: bool = False,
+        backup_version: str = "",
     ) -> None:
         self._stop_anim()
         self._is_closing = False
@@ -330,7 +331,7 @@ class CardDropdownPopover(QWidget):
         self.stop_combo.setCurrentIndex(sidx if sidx >= 0 else 0)
         self.stop_combo.blockSignals(False)
 
-        is_gh = tool.source_type == "github_releases"
+        is_gh = tool.is_online_managed
         self.gh_box.setVisible(is_gh)
         if is_gh:
             cur_norm = str(tool.installed_version or "").strip().lstrip("vV").strip()
@@ -348,6 +349,12 @@ class CardDropdownPopover(QWidget):
             self.btn_gh_update.setVisible(has_upd)
             self.btn_gh_update.setText(f"⬆ Обновить до {tool.latest_available_version}")
             self.btn_gh_rollback.setEnabled(has_rollback)
+            if has_rollback and backup_version:
+                self.btn_gh_rollback.setText(f"Откат ({backup_version})")
+                self.btn_gh_rollback.setToolTip(f"Быстрый офлайн-откат к сохранённой версии {backup_version}")
+            else:
+                self.btn_gh_rollback.setText("Откат")
+                self.btn_gh_rollback.setToolTip("Быстрый офлайн-откат к предыдущей версии")
             self.chk_gh_auto.blockSignals(True)
             self.chk_gh_auto.setChecked(tool.auto_update)
             self.chk_gh_auto.blockSignals(False)

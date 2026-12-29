@@ -288,6 +288,13 @@ def get_apps_dir(data_dir: Path | None = None) -> Path:
     return apps_dir
 
 
+def get_cache_dir(data_dir: Path | None = None) -> Path:
+    base = data_dir if data_dir is not None else get_data_dir()
+    cache_dir = base / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir
+
+
 def get_tools_path(data_dir: Path | None = None) -> Path:
     return (data_dir if data_dir is not None else get_data_dir()) / "tools.json"
 
