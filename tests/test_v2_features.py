@@ -418,16 +418,10 @@ class TestV2CoreAndStability(unittest.TestCase):
                     patch.dict(os.environ, {"UTL_DATA_DIR": "", "APPDATA": str(appdata_dir)}, clear=False),
                 ):
                     info0 = paths_mod.get_data_dir_info()
-                    self.assertFalse(info0["portable_exists"])
-                    self.assertEqual(info0["mode"], "appdata")
-
-                    # Create portable data\ explicitly
-                    ok, _msg, portable = paths_mod.create_portable_data_dir(migrate_from=info0["current_dir"])
-                    self.assertTrue(ok)
-                    self.assertTrue(portable.is_dir())
-                    info1 = paths_mod.get_data_dir_info()
-                    self.assertTrue(info1["portable_exists"])
-                    self.assertEqual(info1["mode"], "portable")
+                    self.assertTrue(info0["portable_exists"])
+                    self.assertEqual(info0["mode"], "portable")
+                    for sub in ("themes", "logs", "backups", "scripts", "cache", "disk_sweep", "net_doctor"):
+                        self.assertTrue((app_dir / "data" / sub).is_dir(), f"missing subdir {sub}")
 
                     # Switch to custom path
                     ok_c, _msg_c = paths_mod.set_custom_data_dir(custom_dir)
@@ -446,6 +440,27 @@ class TestV2CoreAndStability(unittest.TestCase):
 
                     # Clear custom pointer
                     paths_mod.set_custom_data_dir(None)
+
+                # Non-portable locations (Desktop / Downloads / Program Files) fall back to %APPDATA%
+                fake_desktop = Path(app_tmp) / "Desktop"
+                fake_downloads = Path(app_tmp) / "Downloads"
+                fake_desktop.mkdir(exist_ok=True)
+                fake_downloads.mkdir(exist_ok=True)
+                for bad_dir in (fake_desktop, fake_downloads):
+                    paths_mod._CACHED_DATA_DIR = None
+                    paths_mod._PORTABLE_EXISTED_AT_STARTUP = None
+                    with (
+                        patch.object(paths_mod, "get_app_dir", return_value=bad_dir),
+                        patch.object(paths_mod, "is_frozen", return_value=True),
+                        patch.dict(
+                            os.environ,
+                            {"UTL_DATA_DIR": "", "APPDATA": str(appdata_dir), "USERPROFILE": str(app_tmp)},
+                            clear=False,
+                        ),
+                    ):
+                        info_bad = paths_mod.get_data_dir_info()
+                        self.assertEqual(info_bad["mode"], "appdata", f"expected appdata for {bad_dir}")
+                        self.assertFalse((bad_dir / "data").exists(), f"should not create data\\ in {bad_dir}")
             finally:
                 paths_mod._CACHED_DATA_DIR = orig_cache
                 paths_mod._PORTABLE_EXISTED_AT_STARTUP = orig_flag
@@ -728,6 +743,131 @@ class TestV2CoreAndStability(unittest.TestCase):
             binfo = get_launcher_backup_info(data_dir=Path(tmp) / "data")
             self.assertIsNotNone(binfo)
             self.assertEqual(binfo["version"], "2.0.0")
+
+    def test_hybrid_installer_assets_backup_cleanup_and_helper(self) -> None:
+        import json
+        from unittest.mock import MagicMock, patch
+
+        from src.catalog_client import CatalogLauncherRelease, parse_catalog_dict
+        from src.github_client import GitHubAsset, GitHubRelease
+        from src.self_updater import (
+            backup_user_configs_before_update,
+            cleanup_stale_update_files,
+            compute_file_sha256,
+            download_launcher_catalog_release,
+            is_installer_path,
+            launch_installer_self_update,
+            pick_launcher_exe_asset,
+            pick_launcher_setup_asset,
+        )
+
+        # Asset selection keeps Setup.exe separate from portable .exe
+        a_exe = GitHubAsset(name="UnifiedToolLauncher.exe", download_url="https://ex/app.exe", size=10)
+        a_setup = GitHubAsset(name="UnifiedToolLauncher_Setup.exe", download_url="https://ex/setup.exe", size=20)
+        rel = GitHubRelease(tag_name="v2.2.0", name="v2.2.0", html_url="https://ex", assets=[a_setup, a_exe])
+        self.assertIs(pick_launcher_exe_asset(rel), a_exe)
+        self.assertIs(pick_launcher_setup_asset(rel), a_setup)
+        self.assertTrue(is_installer_path("UnifiedToolLauncher_Setup_2.2.0.exe"))
+        self.assertFalse(is_installer_path("UnifiedToolLauncher_2.2.0.exe"))
+
+        # Backward-compatible catalog parsing (with and without installer fields)
+        manifest = parse_catalog_dict(
+            {
+                "schema_version": 1,
+                "launcher": [
+                    {
+                        "version": "2.2.0",
+                        "url": "https://ex/UnifiedToolLauncher.exe",
+                        "sha256": "a" * 64,
+                        "installer_url": "https://ex/UnifiedToolLauncher_Setup.exe",
+                        "installer_sha256": "b" * 64,
+                        "installer_size": 12345,
+                    },
+                    {
+                        "version": "2.1.0",
+                        "url": "https://ex/UnifiedToolLauncher.exe",
+                        "sha256": "c" * 64,
+                    },
+                ],
+                "tools": [],
+            }
+        )
+        self.assertEqual(manifest.launcher[0].installer_size, 12345)
+        self.assertEqual(len(manifest.launcher[0].to_github_release().assets), 2)
+        self.assertEqual(manifest.launcher[1].installer_url, "")
+        self.assertEqual(len(manifest.launcher[1].to_github_release().assets), 1)
+
+        real_exe = Path(sys.executable)
+        real_sha = compute_file_sha256(real_exe)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data_dir = tmp_path / "data"
+            updates_dir = tmp_path / "updates"
+            logs_dir = tmp_path / "logs"
+            (data_dir / "scripts").mkdir(parents=True)
+            updates_dir.mkdir(parents=True)
+            logs_dir.mkdir(parents=True)
+            (data_dir / "settings.json").write_text('{"theme":"dark"}', encoding="utf-8")
+            (data_dir / "scripts" / "net_fix.bat").write_text("@echo off\n", encoding="utf-8")
+
+            # Config backup before update
+            bdir = backup_user_configs_before_update(data_dir=data_dir, version="2.1.1")
+            self.assertIsNotNone(bdir)
+            self.assertTrue((bdir / "settings.json").is_file())
+            manifest_json = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIn("net_fix.bat", manifest_json["scripts"])
+
+            # Prefer Setup.exe download when available
+            from src.catalog_client import CatalogClient
+
+            cat_client = CatalogClient(catalog_url="https://ex/catalog.json", cache_dir=tmp_path / "cache")
+            cat_rel = CatalogLauncherRelease(
+                version="2.2.0",
+                url=real_exe.as_uri(),
+                sha256=real_sha,
+                installer_url=real_exe.as_uri(),
+                installer_sha256=real_sha,
+            )
+            ok_dl, dl_path, dl_info, dl_err = download_launcher_catalog_release(
+                cat_rel, cat_client, dest_dir=updates_dir, prefer_installer=True
+            )
+            self.assertTrue(ok_dl, dl_err)
+            self.assertIsNotNone(dl_path)
+            self.assertTrue(is_installer_path(dl_path))
+            self.assertEqual(dl_info.sha256, real_sha)
+
+            # Generate helper .cmd without executing Setup.exe
+            captured_cmds: list[list[str]] = []
+
+            def _fake_popen(cmd, **_kw):
+                captured_cmds.append(list(cmd))
+                return MagicMock()
+
+            with (
+                patch("src.self_updater.is_frozen", return_value=True),
+                patch("src.self_updater.get_updates_dir", return_value=updates_dir),
+                patch("src.self_updater.get_update_logs_dir", return_value=logs_dir),
+                patch("src.self_updater.stage_current_launcher_backup", return_value=None),
+                patch("src.self_updater.backup_user_configs_before_update", return_value=bdir),
+                patch("src.self_updater.subprocess.Popen", side_effect=_fake_popen),
+                patch("src.self_updater.get_action_journal", return_value=MagicMock()),
+            ):
+                ok_upd, _msg = launch_installer_self_update(dl_path, app_dir=tmp_path / "App Dir")
+            self.assertTrue(ok_upd)
+            self.assertEqual(len(captured_cmds), 1)
+            cmd_file = Path(captured_cmds[0][2])
+            self.assertTrue(cmd_file.is_file())
+            cmd_text = cmd_file.read_text(encoding="utf-8")
+            self.assertIn("/SILENT", cmd_text)
+            self.assertIn("/CLOSEAPPLICATIONS", cmd_text)
+            self.assertIn(f'/DIR="{(tmp_path / "App Dir").resolve()}"', cmd_text)
+
+            # Cleanup stale update files
+            removed = cleanup_stale_update_files(updates_dir=updates_dir)
+            self.assertGreaterEqual(removed, 2)
+            self.assertFalse(dl_path.exists())
+            self.assertFalse(cmd_file.exists())
 
 
 if __name__ == "__main__":

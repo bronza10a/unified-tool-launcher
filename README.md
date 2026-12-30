@@ -3,7 +3,7 @@
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![PyQt6](https://img.shields.io/badge/UI-PyQt6-41CD52?logo=qt&logoColor=white)
-![Version](https://img.shields.io/badge/version-2.1.1-6C8CFF)
+![Version](https://img.shields.io/badge/version-2.2.0-6C8CFF)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 Современный десктопный лаунчер и центр утилит для Windows (собирается в единый `.exe`), позволяющий из одного окна управлять приложениями, `.bat`/`.cmd`-скриптами (включая `zapret-discord-youtube`), профилями запуска, сетью, дисками и автозагрузкой.
@@ -23,6 +23,7 @@
 
 ### Установка и обновления
 - **Статический каталог `catalog.json` (без токена и без лимитов REST API):** проверка обновлений лаунчера и утилит из настраиваемого URL манифеста (`raw.githubusercontent.com` / GitHub Pages) с полной историей версий, локальным TTL-кэшем (15–30 мин), `ETag` / `If-Modified-Since` и неблокирующим офлайн-fallback (при `404` от GitHub автоматически используется `releases.atom`).
+- **Гибридное автообновление через `Setup.exe` с fallback на `.exe`:** при наличии `UnifiedToolLauncher_Setup.exe` в релизе обновление загружается в `%LOCALAPPDATA%\UnifiedToolLauncher\updates\`, выполняется бэкап конфигов и списка скриптов в `data\backups\`, после чего установщик тихо обновляет приложение с сохранением пользовательских данных. При отсутствии `Setup.exe` используется прямая замена `UnifiedToolLauncher.exe`.
 - **Установка из любых источников:** из каталога `catalog.json`, из чужих GitHub-репозиториев через `releases.atom` / `tags.atom`, по прямой ссылке на `.zip`/`.exe` или из локального архива/папки с сохранением пользовательских путей (`preserve_paths`).
 - **Выбор любой версии и офлайн-откат:** установка и откат к любой прошлой версии лаунчера и утилит из `catalog.json` с проверкой `SHA-256`, а также быстрый офлайн-откат из локального бэкапа (`data/backups/launcher_prev` и `.bak` для лаунчера, `backups/` для утилит).
 
@@ -43,19 +44,24 @@
 
 ## Хранение данных и Portable-режим
 
-- По умолчанию данные, настройки и логи хранятся в `%APPDATA%\UnifiedToolLauncher`.
-- Если создать папку `data/` рядом с `UnifiedToolLauncher.exe`, приложение автоматически переключается в **portable-режим** и хранит всё внутри неё.
+- В обычной доступной для записи папке (включая установку «Только для меня» в `%LOCALAPPDATA%\Programs\UnifiedToolLauncher`) папка `data/` со всеми подпапками (`themes`, `logs`, `backups`, `scripts`, `cache`, `disk_sweep`, `net_doctor`) создаётся автоматически рядом с `.exe`.
+- Если `UnifiedToolLauncher.exe` запущен прямо с **Рабочего стола**, из **Загрузок** или из защищённой папки (`Program Files` / `Windows`), данные автоматически хранятся в `%APPDATA%\UnifiedToolLauncher`, чтобы не создавать лишние папки рядом.
+- Временные файлы и логи автообновления хранятся отдельно в `%LOCALAPPDATA%\UnifiedToolLauncher\{updates,logs}`.
 
 ---
 
 ## Установка и запуск
 
-### Вариант 1: Готовый `.exe` (рекомендуется)
+### Вариант 1: Установщик `Setup.exe` (рекомендуется)
 1. Перейдите на страницу **Releases**: `https://github.com/bronza10a/unified-tool-launcher/releases`
-2. Скачайте `UnifiedToolLauncher.exe` (при желании проверьте контрольную сумму по `SHA256SUMS.txt`).
-3. Запустите файл. Для portable-режима предварительно создайте папку `data` рядом с ним.
+2. Скачайте `UnifiedToolLauncher_Setup.exe` и запустите мастер установки (RU/EN).
+3. Выберите режим: **«Только для меня»** (без UAC, `%LOCALAPPDATA%\Programs\UnifiedToolLauncher`) или **«Для всех пользователей»** (с UAC, `Program Files`), и отметьте нужные ярлыки/опции.
 
-### Вариант 2: Запуск из исходников
+### Вариант 2: Портативный `.exe`
+1. Скачайте `UnifiedToolLauncher.exe` (при желании проверьте контрольную сумму по `SHA256SUMS.txt`).
+2. Поместите файл в отдельную папку и запустите — структура `data/` создастся автоматически.
+
+### Вариант 3: Запуск из исходников
 Требования: **Windows 10/11**, **Python 3.11+**.
 
 ```powershell
@@ -75,11 +81,11 @@ python -m venv .venv
 # Запуск модульных тестов
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 
-# Сборка dist\UnifiedToolLauncher.exe
+# Сборка dist\UnifiedToolLauncher.exe и dist\UnifiedToolLauncher_Setup.exe (при наличии Inno Setup 6)
 .venv\Scripts\python.exe build.py
 ```
 
-Скрипт [build.py](build.py) автоматически генерирует иконку `assets/app.ico` (если отсутствует), формирует `UnifiedToolLauncher.spec` и собирает оптимизированный single-file `.exe` с помощью PyInstaller.
+Скрипт [build.py](build.py) автоматически генерирует иконку `assets/app.ico` (если отсутствует), формирует `UnifiedToolLauncher.spec`, собирает оптимизированный single-file `.exe` с помощью PyInstaller и при наличии `ISCC.exe` (Inno Setup 6) компилирует `dist\UnifiedToolLauncher_Setup.exe` (поддерживаются флаги `--installer`, `--no-installer`, `--installer-only`).
 
 ---
 
@@ -88,6 +94,7 @@ python -m venv .venv
 ```text
 .
 ├── assets/                  # Иконка и ресурсы приложения
+├── installer/               # Скрипт установщика Inno Setup 6 (UnifiedToolLauncher.iss)
 ├── scripts/                 # PowerShell-скрипты QA-проверок и update_catalog.py
 ├── src/
 │   ├── disk_sweep/          # Модуль безопасной очистки диска

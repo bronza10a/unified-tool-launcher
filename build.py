@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -11,12 +13,15 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
+from src.version import APP_VERSION
+
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "assets"
 ICON_PATH = ASSETS / "app.ico"
 MANIFEST_PATH = ROOT / "uac_manifest.xml"
 VERSION_FILE = ROOT / "version_info.txt"
 SPEC_PATH = ROOT / "UnifiedToolLauncher.spec"
+ISS_PATH = ROOT / "installer" / "UnifiedToolLauncher.iss"
 
 
 def _ico_is_bmp(path: Path) -> bool:
@@ -169,6 +174,51 @@ exe = EXE(
     return SPEC_PATH
 
 
+def find_iscc() -> Path | None:
+    """Locate Inno Setup compiler (ISCC.exe) on PATH or standard install locations."""
+    on_path = shutil.which("ISCC.exe") or shutil.which("ISCC")
+    if on_path:
+        return Path(on_path)
+    candidates = [
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Inno Setup 6" / "ISCC.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Inno Setup 6" / "ISCC.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Inno Setup 6" / "ISCC.exe",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def build_installer(version: str = APP_VERSION) -> int:
+    exe = ROOT / "dist" / "UnifiedToolLauncher.exe"
+    if not exe.is_file():
+        print(f"ERROR: {exe} not found. Build the executable first.", file=sys.stderr)
+        return 1
+    if not ISS_PATH.is_file():
+        print(f"ERROR: Installer script not found: {ISS_PATH}", file=sys.stderr)
+        return 1
+    iscc = find_iscc()
+    if iscc is None:
+        print("WARN: ISCC.exe (Inno Setup 6) not found. Skipping Setup.exe build.")
+        return 2
+    cmd = [
+        str(iscc),
+        f"/DMyAppVersion={version}",
+        f"/DMySourceExe={exe}",
+        f"/DMyOutputDir={ROOT / 'dist'}",
+        f"/DMyIconFile={ICON_PATH}",
+        str(ISS_PATH),
+    ]
+    print("Running:", " ".join(cmd))
+    res = subprocess.run(cmd, cwd=str(ROOT))
+    if res.returncode == 0:
+        setup_exe = ROOT / "dist" / "UnifiedToolLauncher_Setup.exe"
+        if setup_exe.exists():
+            print(f"OK: {setup_exe} ({setup_exe.stat().st_size / (1024 * 1024):.1f} MB)")
+    return res.returncode
+
+
 def build_exe() -> int:
     generate_icon()
     spec = write_spec()
@@ -189,5 +239,37 @@ def build_exe() -> int:
     return res.returncode
 
 
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build UnifiedToolLauncher.exe and optionally Setup.exe.")
+    parser.add_argument("--installer", action="store_true", help="Require Inno Setup build (fail if ISCC missing).")
+    parser.add_argument("--no-installer", action="store_true", help="Skip building UnifiedToolLauncher_Setup.exe.")
+    parser.add_argument(
+        "--installer-only",
+        action="store_true",
+        help="Build only UnifiedToolLauncher_Setup.exe from existing dist/UnifiedToolLauncher.exe.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.installer_only:
+        rc = build_installer()
+        return 0 if rc == 0 else rc
+
+    rc = build_exe()
+    if rc != 0:
+        return rc
+
+    if args.no_installer:
+        return 0
+
+    iscc = find_iscc()
+    if iscc is None:
+        if args.installer:
+            print("ERROR: --installer was requested, but ISCC.exe (Inno Setup 6) is not installed.", file=sys.stderr)
+            return 1
+        print("INFO: ISCC.exe not found; skipping UnifiedToolLauncher_Setup.exe build.")
+        return 0
+    return build_installer()
+
+
 if __name__ == "__main__":
-    raise SystemExit(build_exe())
+    raise SystemExit(main())

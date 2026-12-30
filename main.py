@@ -76,12 +76,13 @@ def main() -> int:
     from PyQt6.QtWidgets import QApplication
 
     from src.logger import init_logging, install_global_exception_hooks, shutdown_logging
-    from src.paths import get_data_dir, record_startup_portable_state
+    from src.paths import ensure_startup_dirs, get_data_dir, record_startup_portable_state
+    from src.self_updater import cleanup_stale_update_files
     from src.storage import ensure_default_configs, load_settings
     from src.version import APP_DISPLAY_NAME, APP_VERSION
 
     record_startup_portable_state()
-    get_data_dir()
+    ensure_startup_dirs(get_data_dir())
     settings = load_settings()
     log = init_logging(settings.log_level)
     log.info("Starting %s v%s (frozen=%s)", APP_DISPLAY_NAME, APP_VERSION, getattr(sys, "frozen", False))
@@ -127,6 +128,7 @@ def main() -> int:
 
     QTimer.singleShot(0, _log_ready)
     QTimer.singleShot(120, ensure_default_configs)
+    QTimer.singleShot(1500, cleanup_stale_update_files)
 
     auto_quit_ms = _parse_auto_quit_ms(sys.argv)
     if auto_quit_ms is not None:

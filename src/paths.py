@@ -12,7 +12,7 @@ from src.version import APP_NAME
 
 _CACHED_DATA_DIR: Path | None = None
 _PORTABLE_EXISTED_AT_STARTUP: bool | None = None
-_DATA_SUBDIRS = ("themes", "logs", "backups", "disk_sweep", "net_doctor")
+_DATA_SUBDIRS = ("themes", "logs", "backups", "scripts", "cache", "disk_sweep", "net_doctor")
 _CUSTOM_PATH_FILENAME = "utl_data_path.txt"
 
 
@@ -33,6 +33,122 @@ def get_portable_data_dir() -> Path:
 def get_appdata_data_dir() -> Path:
     appdata = os.environ.get("APPDATA") or str(Path.home())
     return Path(appdata) / APP_NAME
+
+
+def get_local_appdata_dir() -> Path:
+    local_appdata = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())
+    return Path(local_appdata) / APP_NAME
+
+
+def get_updates_dir() -> Path:
+    updates_dir = get_local_appdata_dir() / "updates"
+    updates_dir.mkdir(parents=True, exist_ok=True)
+    return updates_dir
+
+
+def get_update_logs_dir() -> Path:
+    logs_dir = get_local_appdata_dir() / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    return logs_dir
+
+
+def _win_known_folder(folder_id: str) -> Path | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+        guid = _GUID()
+        if ole32.CLSIDFromString(folder_id, ctypes.byref(guid)) != 0:
+            return None
+        psz_path = ctypes.c_wchar_p()
+        if shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(psz_path)) != 0:
+            return None
+        try:
+            if psz_path.value:
+                return Path(psz_path.value)
+        finally:
+            ole32.CoTaskMemFree(psz_path)
+    except Exception:
+        return None
+    return None
+
+
+def _is_same_or_under(path: Path, root: Path) -> bool:
+    try:
+        p = path.resolve()
+        r = root.resolve()
+    except OSError:
+        p = Path(os.path.normcase(os.path.abspath(str(path))))
+        r = Path(os.path.normcase(os.path.abspath(str(root))))
+    try:
+        p.relative_to(r)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_non_portable_location(app_dir: Path) -> bool:
+    """Return True for Desktop, Downloads, Program Files, or Windows directories.
+
+    Prevents silently creating a data\\ folder on the Desktop, in Downloads, or inside
+    protected OS directories when running the portable executable there.
+    """
+    candidates_exact: list[Path] = []
+    candidates_under: list[Path] = []
+
+    userprofile = os.environ.get("USERPROFILE", "").strip()
+    if userprofile:
+        up = Path(userprofile)
+        candidates_exact.extend([up / "Desktop", up / "Downloads"])
+    for env_key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        od = os.environ.get(env_key, "").strip()
+        if od:
+            candidates_exact.append(Path(od) / "Desktop")
+    home = Path.home()
+    candidates_exact.extend([home / "Desktop", home / "Downloads"])
+
+    for fid in (
+        "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}",  # FOLDERID_Desktop
+        "{374DE290-123F-4565-9164-39C4925E467B}",  # FOLDERID_Downloads
+    ):
+        kf = _win_known_folder(fid)
+        if kf is not None:
+            candidates_exact.append(kf)
+
+    try:
+        resolved_app = app_dir.resolve()
+    except OSError:
+        resolved_app = Path(os.path.normcase(os.path.abspath(str(app_dir))))
+
+    for root in candidates_exact:
+        try:
+            if resolved_app == root.resolve():
+                return True
+        except OSError:
+            if os.path.normcase(str(resolved_app)) == os.path.normcase(str(root)):
+                return True
+
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot", "WINDIR"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            candidates_under.append(Path(val))
+    for root in candidates_under:
+        if _is_same_or_under(resolved_app, root):
+            return True
+
+    return False
 
 
 def _pointer_candidates() -> list[Path]:
@@ -139,9 +255,9 @@ def _can_create_in_dir(parent: Path) -> bool:
 def get_data_dir() -> Path:
     """Return active data directory (UTL_DATA_DIR -> custom path -> portable data\\ -> %APPDATA%).
 
-    In frozen (.exe) mode, if portable data\\ does not yet exist next to the .exe,
-    falls back to %APPDATA%\\UnifiedToolLauncher without silently creating data\\,
-    so the user can explicitly create data\\ or pick a custom directory from the UI.
+    Automatically creates portable data\\ (with all required subdirs) next to the executable
+    when located in a regular writable folder. Skips auto-creation on the Desktop, in Downloads,
+    or inside protected OS folders (Program Files / Windows), falling back to %APPDATA% instead.
     """
     override = os.environ.get("UTL_DATA_DIR", "").strip()
     if override:
@@ -160,10 +276,13 @@ def get_data_dir() -> Path:
     if custom_dir is not None and _is_writable_dir(custom_dir):
         data_dir = custom_dir
     else:
+        app_dir = get_app_dir()
         portable_dir = get_portable_data_dir()
         if portable_dir.is_dir() and _is_writable_dir(portable_dir):
             data_dir = portable_dir
         elif not is_frozen() and _is_writable_dir(portable_dir):
+            data_dir = portable_dir
+        elif not _is_non_portable_location(app_dir) and _is_writable_dir(portable_dir):
             data_dir = portable_dir
         else:
             data_dir = get_appdata_data_dir()
@@ -173,6 +292,19 @@ def get_data_dir() -> Path:
         (data_dir / sub).mkdir(parents=True, exist_ok=True)
     _CACHED_DATA_DIR = data_dir
     return data_dir
+
+
+def ensure_startup_dirs(data_dir: Path | None = None) -> Path:
+    """Ensure active data\\ subdirectories and LocalAppData updates/logs directories exist."""
+    base = data_dir if data_dir is not None else get_data_dir()
+    for sub in _DATA_SUBDIRS:
+        (base / sub).mkdir(parents=True, exist_ok=True)
+    try:
+        get_updates_dir()
+        get_update_logs_dir()
+    except OSError:
+        pass
+    return base
 
 
 def copy_user_data(src_dir: Path, dst_dir: Path) -> int:
@@ -272,6 +404,13 @@ def get_backups_dir(data_dir: Path | None = None) -> Path:
     backups_dir = base / "backups"
     backups_dir.mkdir(parents=True, exist_ok=True)
     return backups_dir
+
+
+def get_scripts_dir(data_dir: Path | None = None) -> Path:
+    base = data_dir if data_dir is not None else get_data_dir()
+    scripts_dir = base / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    return scripts_dir
 
 
 def get_temp_dir(data_dir: Path | None = None) -> Path:

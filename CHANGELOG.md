@@ -2,6 +2,17 @@
 
 Все заметные изменения в проекте **Unified Tool Launcher** фиксируются в этом файле.
 
+## [2.2.0] — 2026-12-30
+
+### Добавлено
+- **Гибридный установщик Inno Setup 6 (`UnifiedToolLauncher_Setup.exe`):** добавлен скрипт `installer/UnifiedToolLauncher.iss` (RU/EN) с выбором режима установки («Только для меня» в `%LocalAppData%\Programs\UnifiedToolLauncher` без UAC или «Для всех пользователей» в `Program Files` с UAC), явными чекбоксами задач (меню «Пуск», ярлык на Рабочем столе, автозапуск `--minimized`, инициализация структуры папок, сохранение данных при обновлении) и безопасным деинсталлятором (кнопка «Нет» по умолчанию при запросе удаления `data\`).
+- **Гибридное автообновление через `Setup.exe` с fallback на `.exe`:** при наличии установщика в релизе лаунчер скачивает `UnifiedToolLauncher_Setup.exe` в `%LOCALAPPDATA%\UnifiedToolLauncher\updates\`, проверяет `SHA-256` и PE, сохраняет резервную копию конфигов и списка скриптов в `data\backups\pre_update_*\` и выполняет тихое обновление (`/SILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /DIR=...`) с автоочисткой временных файлов при старте; при отсутствии установщика выполняется прямая замена `UnifiedToolLauncher.exe`.
+- **Обратно совместимая поддержка `Setup.exe` в `catalog.json`:** в `CatalogLauncherRelease` и `scripts/update_catalog.py` добавлены опциональные поля `installer_url`, `installer_sha256` и `installer_size`.
+- **Интеграция установщика в сборку и зеркало:** `build.py` автоматически находит `ISCC.exe` и собирает `dist\UnifiedToolLauncher_Setup.exe` (флаги `--installer`, `--no-installer`, `--installer-only`); `scripts/sync_github_pack.py` поддерживает синхронизацию `installer/` и второго артефакта в `SHA256SUMS.txt`.
+
+### Изменено
+- **Автоинициализация структуры `data\` с защитой системных папок:** расширен список обязательных подпапок (`themes`, `logs`, `backups`, `scripts`, `cache`, `disk_sweep`, `net_doctor`). В обычной доступной для записи папке `data\` создаётся автоматически; при запуске прямо с Рабочего стола, из Загрузок или из `Program Files` / `Windows` лаунчер использует `%APPDATA%\UnifiedToolLauncher`.
+
 ## [2.1.1] — 2026-12-30
 
 ### Добавлено

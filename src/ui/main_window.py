@@ -58,6 +58,8 @@ from src.self_updater import (
     LauncherUpdateCheckResult,
     check_launcher_catalog_update,
     download_launcher_catalog_release,
+    is_installer_path,
+    launch_installer_self_update,
     launch_offline_self_update,
 )
 from src.version import APP_VERSION
@@ -2097,10 +2099,15 @@ class MainWindow(FramelessBaseWindow):
     def _prompt_install_launcher_update(self, res: LauncherUpdateCheckResult) -> None:
         rel = res.release
         html_url = str(getattr(rel, "html_url", "") or f"{LAUNCHER_GITHUB_REPO_URL}/releases")
-        asset = res.exe_asset
+        asset = res.setup_asset if res.setup_asset is not None else res.exe_asset
         size_line = ""
         if asset is not None and getattr(asset, "size", 0) > 0:
             size_line = f"\nРазмер файла: {asset.size / (1024 * 1024):.1f} МБ"
+        kind_line = (
+            "\nСпособ обновления: установщик Setup.exe (тихое обновление с сохранением data\\)"
+            if res.setup_asset is not None
+            else "\nСпособ обновления: прямая замена UnifiedToolLauncher.exe"
+        )
         body = str(getattr(rel, "body", "") or "").strip()
         notes_part = ""
         if body:
@@ -2115,12 +2122,12 @@ class MainWindow(FramelessBaseWindow):
         box.setIcon(QMessageBox.Icon.Information)
         text = (
             f"Доступна новая версия Unified Tool Launcher: {res.latest_version}\n"
-            f"Текущая версия: v{APP_VERSION}{size_line}{notes_part}"
+            f"Текущая версия: v{APP_VERSION}{size_line}{kind_line}{notes_part}"
         )
         if not is_frozen():
-            text += "\n\nАвтоматическая подмена .exe доступна только в собранной версии (сейчас запуск из исходников)."
+            text += "\n\nАвтоматическое обновление доступно только в собранной версии (сейчас запуск из исходников)."
         elif asset is None:
-            text += "\n\nВ релизе не найден файл UnifiedToolLauncher.exe."
+            text += "\n\nВ релизе не найден файл UnifiedToolLauncher_Setup.exe или UnifiedToolLauncher.exe."
         box.setText(text)
 
         btn_install = box.addButton("Скачать и обновить", QMessageBox.ButtonRole.AcceptRole) if can_auto_install else None
@@ -2134,7 +2141,7 @@ class MainWindow(FramelessBaseWindow):
             webbrowser.open(html_url)
 
     def _start_launcher_update_download(self, res: LauncherUpdateCheckResult) -> None:
-        if self._launcher_download_running or res.release is None or res.exe_asset is None:
+        if self._launcher_download_running or res.release is None or (res.exe_asset is None and res.setup_asset is None):
             return
         self._launcher_download_running = True
         self.launcher_update_btn.setEnabled(False)
@@ -2151,9 +2158,12 @@ class MainWindow(FramelessBaseWindow):
         catalog_client = self._make_catalog_client()
         cat_rel = CatalogLauncherRelease(
             version=res.latest_version,
-            url=str(getattr(res.exe_asset, "download_url", "") or ""),
+            url=str(getattr(res.exe_asset, "download_url", "") or "") if res.exe_asset is not None else "",
             sha256=res.expected_sha256,
-            size=int(getattr(res.exe_asset, "size", 0) or 0),
+            size=int(getattr(res.exe_asset, "size", 0) or 0) if res.exe_asset is not None else 0,
+            installer_url=str(getattr(res.setup_asset, "download_url", "") or "") if res.setup_asset is not None else "",
+            installer_sha256=res.expected_setup_sha256,
+            installer_size=int(getattr(res.setup_asset, "size", 0) or 0) if res.setup_asset is not None else 0,
         )
 
         def _worker() -> None:
@@ -2203,17 +2213,32 @@ class MainWindow(FramelessBaseWindow):
                 f"Файл {Path(exe_path).name} загружен и проверен (SHA-256).",
                 result=res,
             )
+        use_installer = is_installer_path(exe_path)
+        if use_installer:
+            prompt_text = (
+                f"Установщик обновления {ver_str} загружен и проверен.\n"
+                f"SHA-256: {sha}\n\n"
+                "Запустить тихое обновление через установщик?\n"
+                "Пользовательские настройки, темы и скрипты сохранятся и будут предварительно скопированы в data\\backups\\."
+            )
+        else:
+            prompt_text = (
+                f"Обновление {ver_str} загружено и проверено.\n"
+                f"SHA-256: {sha}\n\n"
+                "Заменить текущий .exe и перезапустить лаунчер?\nПредыдущая версия сохранится как .exe.bak."
+            )
         ans = QMessageBox.question(
             self,
             "Установка обновления",
-            f"Обновление {ver_str} загружено и проверено.\n"
-            f"SHA-256: {sha}\n\n"
-            "Заменить текущий .exe и перезапустить лаунчер?\nПредыдущая версия сохранится как .exe.bak.",
+            prompt_text,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
-        launched, msg = launch_offline_self_update(exe_path, is_rollback=False)
+        if use_installer:
+            launched, msg = launch_installer_self_update(exe_path)
+        else:
+            launched, msg = launch_offline_self_update(exe_path, is_rollback=False)
         if launched:
             QMessageBox.information(self, "Обновление лаунчера", msg)
             self._quit_app()

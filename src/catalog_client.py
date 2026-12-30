@@ -112,6 +112,9 @@ class CatalogLauncherRelease:
     sha256: str = ""
     notes: str = ""
     size: int = 0
+    installer_url: str = ""
+    installer_sha256: str = ""
+    installer_size: int = 0
 
     @property
     def display_label(self) -> str:
@@ -126,20 +129,36 @@ class CatalogLauncherRelease:
         asset_name = _infer_filename_from_url(self.url, "UnifiedToolLauncher.exe")
         if not asset_name.lower().endswith(".exe"):
             asset_name = "UnifiedToolLauncher.exe"
-        asset = GitHubAsset(
-            name=asset_name,
-            download_url=self.url,
-            size=max(0, int(self.size or 0)),
-            sha256=_normalize_sha256(self.sha256),
-        )
+        assets: list[GitHubAsset] = []
+        if self.url:
+            assets.append(
+                GitHubAsset(
+                    name=asset_name,
+                    download_url=self.url,
+                    size=max(0, int(self.size or 0)),
+                    sha256=_normalize_sha256(self.sha256),
+                )
+            )
+        if self.installer_url:
+            inst_name = _infer_filename_from_url(self.installer_url, "UnifiedToolLauncher_Setup.exe")
+            if not inst_name.lower().endswith(".exe") or "setup" not in inst_name.lower():
+                inst_name = "UnifiedToolLauncher_Setup.exe"
+            assets.append(
+                GitHubAsset(
+                    name=inst_name,
+                    download_url=self.installer_url,
+                    size=max(0, int(self.installer_size or 0)),
+                    sha256=_normalize_sha256(self.installer_sha256),
+                )
+            )
         return GitHubRelease(
             tag_name=self.version,
             name=self.version,
-            html_url=self.url,
+            html_url=self.url or self.installer_url,
             prerelease=(self.channel == "prerelease"),
             published_at=self.date,
             body=self.notes,
-            assets=[asset] if self.url else [],
+            assets=assets,
         )
 
 
@@ -282,6 +301,10 @@ def parse_catalog_dict(data: Any) -> CatalogManifest:
             sz = max(0, int(entry.get("size") or 0))
         except (TypeError, ValueError):
             sz = 0
+        try:
+            inst_sz = max(0, int(entry.get("installer_size") or 0))
+        except (TypeError, ValueError):
+            inst_sz = 0
         launcher_releases.append(
             CatalogLauncherRelease(
                 version=ver,
@@ -291,6 +314,9 @@ def parse_catalog_dict(data: Any) -> CatalogManifest:
                 sha256=_normalize_sha256(entry.get("sha256")),
                 notes=str(entry.get("notes") or "").strip(),
                 size=sz,
+                installer_url=str(entry.get("installer_url") or "").strip(),
+                installer_sha256=_normalize_sha256(entry.get("installer_sha256")),
+                installer_size=inst_sz,
             )
         )
 

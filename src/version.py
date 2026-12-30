@@ -6,8 +6,8 @@ import re
 
 APP_NAME = "UnifiedToolLauncher"
 APP_DISPLAY_NAME = "Unified Tool Launcher"
-APP_VERSION = "2.1.1"
-APP_VERSION_TUPLE = (2, 1, 1, 0)
+APP_VERSION = "2.2.0"
+APP_VERSION_TUPLE = (2, 2, 0, 0)
 
 
 def parse_version_tuple(version_str: str) -> tuple[int, ...]:

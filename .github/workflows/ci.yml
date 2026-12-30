@@ -32,9 +32,11 @@ jobs:
       - name: Build single-file executable
         run: python build.py
 
-      - name: Upload built executable
+      - name: Upload built executables
         uses: actions/upload-artifact@v4
         with:
           name: UnifiedToolLauncher-win64
-          path: dist/UnifiedToolLauncher.exe
-          if-no-files-found: error
+          path: |
+            dist/UnifiedToolLauncher.exe
+            dist/UnifiedToolLauncher_Setup.exe
+          if-no-files-found: warn

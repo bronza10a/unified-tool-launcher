@@ -59,6 +59,9 @@ def update_catalog_data(
     date: str = "",
     notes: str = "",
     size: int = 0,
+    installer_url: str = "",
+    installer_sha256: str = "",
+    installer_size: int = 0,
     tool_id: str = "",
     tool_name: str = "",
     description: str = "",
@@ -92,6 +95,18 @@ def update_catalog_data(
         }
         if size > 0:
             entry["size"] = int(size)
+        norm_inst_url = str(installer_url or "").strip()
+        if norm_inst_url:
+            norm_inst_sha = str(installer_sha256 or "").strip().lower()
+            if norm_inst_sha.startswith("sha256:"):
+                norm_inst_sha = norm_inst_sha.split(":", 1)[1].strip()
+            if norm_inst_sha and not _SHA256_RE.fullmatch(norm_inst_sha):
+                raise ValueError(f"Invalid installer SHA-256 hex digest: {installer_sha256!r}")
+            entry["installer_url"] = norm_inst_url
+            if norm_inst_sha:
+                entry["installer_sha256"] = norm_inst_sha
+            if installer_size > 0:
+                entry["installer_size"] = int(installer_size)
         existing = catalog.get("launcher") if isinstance(catalog.get("launcher"), list) else []
         catalog["launcher"] = _prepend_unique_release(existing, entry)
         return catalog
@@ -160,6 +175,10 @@ def main() -> int:
     parser.add_argument("--file", default="", help="Local artifact path to compute SHA-256 and size")
     parser.add_argument("--sha256", default="", help="Precomputed SHA-256 hex digest")
     parser.add_argument("--size", type=int, default=0, help="Artifact size in bytes")
+    parser.add_argument("--installer-url", default="", help="Optional Setup.exe download URL (for --type launcher)")
+    parser.add_argument("--installer-file", default="", help="Optional local Setup.exe path to compute SHA-256/size")
+    parser.add_argument("--installer-sha256", default="", help="Optional precomputed Setup.exe SHA-256")
+    parser.add_argument("--installer-size", type=int, default=0, help="Optional Setup.exe size in bytes")
     parser.add_argument("--notes", default="", help="Release notes")
     parser.add_argument("--notes-file", default="", help="Path to UTF-8 release notes file")
     parser.add_argument("--tool-id", default="", help="Tool identifier (for --type tool)")
@@ -177,6 +196,24 @@ def main() -> int:
         sha, computed_size = compute_sha256(Path(args.file))
         if size <= 0:
             size = computed_size
+
+    inst_url = args.installer_url
+    inst_sha = args.installer_sha256
+    inst_size = args.installer_size
+    if args.installer_file:
+        inst_path = Path(args.installer_file)
+        if inst_path.is_file():
+            inst_sha, computed_inst_size = compute_sha256(inst_path)
+            if inst_size <= 0:
+                inst_size = computed_inst_size
+    elif args.kind == "launcher" and args.file:
+        sibling_setup = Path(args.file).resolve().parent / "UnifiedToolLauncher_Setup.exe"
+        if sibling_setup.is_file():
+            inst_sha, computed_inst_size = compute_sha256(sibling_setup)
+            if inst_size <= 0:
+                inst_size = computed_inst_size
+            if not inst_url and "/" in args.url:
+                inst_url = args.url.rsplit("/", 1)[0] + "/UnifiedToolLauncher_Setup.exe"
 
     notes = args.notes
     if args.notes_file and Path(args.notes_file).is_file():
@@ -196,6 +233,9 @@ def main() -> int:
         date=args.date,
         notes=notes,
         size=size,
+        installer_url=inst_url,
+        installer_sha256=inst_sha,
+        installer_size=inst_size,
         tool_id=args.tool_id,
         tool_name=args.tool_name,
         description=args.description,

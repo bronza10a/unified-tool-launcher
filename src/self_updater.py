@@ -19,7 +19,15 @@ from pathlib import Path
 from typing import Any, Callable
 
 from src.action_journal import get_action_journal
-from src.paths import get_backups_dir, get_data_dir, is_frozen
+from src.paths import (
+    get_app_dir,
+    get_backups_dir,
+    get_data_dir,
+    get_scripts_dir,
+    get_update_logs_dir,
+    get_updates_dir,
+    is_frozen,
+)
 from src.version import APP_VERSION
 from src.win_utils import clean_child_env
 
@@ -27,6 +35,7 @@ LAUNCHER_GITHUB_OWNER = "bronza10a"
 LAUNCHER_GITHUB_REPO = "unified-tool-launcher"
 LAUNCHER_GITHUB_REPO_URL = f"https://github.com/{LAUNCHER_GITHUB_OWNER}/{LAUNCHER_GITHUB_REPO}"
 LAUNCHER_EXE_ASSET_NAME = "UnifiedToolLauncher.exe"
+LAUNCHER_SETUP_ASSET_NAME = "UnifiedToolLauncher_Setup.exe"
 LAUNCHER_SUMS_ASSET_NAME = "SHA256SUMS.txt"
 
 
@@ -38,6 +47,8 @@ class LauncherUpdateCheckResult:
     release: Any = None
     exe_asset: Any = None
     expected_sha256: str = ""
+    setup_asset: Any = None
+    expected_setup_sha256: str = ""
     etag: str = ""
     not_modified: bool = False
     error: str = ""
@@ -81,8 +92,35 @@ def is_newer_launcher_version(remote_tag: str, current_version: str = APP_VERSIO
     return bool(cur_pre and not remote_pre)
 
 
+def is_installer_path(path: Path | str | None) -> bool:
+    """Return True if path points to a Setup installer binary rather than the portable .exe."""
+    if not path:
+        return False
+    name = Path(path).name.lower()
+    return name.endswith(".exe") and "setup" in name
+
+
+def pick_launcher_setup_asset(release: Any) -> Any:
+    """Select UnifiedToolLauncher_Setup.exe (or fallback *setup*.exe asset) from a GitHubRelease."""
+    assets = list(getattr(release, "assets", None) or [])
+    if not assets:
+        return None
+    for asset in assets:
+        if getattr(asset, "is_source_zipball", False):
+            continue
+        if str(getattr(asset, "name", "") or "").lower() == LAUNCHER_SETUP_ASSET_NAME.lower():
+            return asset
+    for asset in assets:
+        if getattr(asset, "is_source_zipball", False):
+            continue
+        low = str(getattr(asset, "name", "") or "").lower()
+        if low.endswith(".exe") and "setup" in low:
+            return asset
+    return None
+
+
 def pick_launcher_exe_asset(release: Any) -> Any:
-    """Select UnifiedToolLauncher.exe (or fallback first .exe asset) from a GitHubRelease."""
+    """Select UnifiedToolLauncher.exe (or fallback first non-setup .exe asset) from a GitHubRelease."""
     assets = list(getattr(release, "assets", None) or [])
     if not assets:
         return None
@@ -94,7 +132,8 @@ def pick_launcher_exe_asset(release: Any) -> Any:
     for asset in assets:
         if getattr(asset, "is_source_zipball", False):
             continue
-        if str(getattr(asset, "name", "") or "").lower().endswith(".exe"):
+        low = str(getattr(asset, "name", "") or "").lower()
+        if low.endswith(".exe") and "setup" not in low:
             return asset
     return None
 
@@ -198,7 +237,9 @@ def check_launcher_github_update(
         latest_tag = str(getattr(latest, "tag_name", "") or "").strip()
         newer = is_newer_launcher_version(latest_tag, current_version)
         exe_asset = pick_launcher_exe_asset(latest)
-        sha = extract_launcher_expected_sha256(latest, exe_asset, client=None)
+        setup_asset = pick_launcher_setup_asset(latest)
+        sha = extract_launcher_expected_sha256(latest, exe_asset, client=None) if exe_asset is not None else ""
+        setup_sha = extract_launcher_expected_sha256(latest, setup_asset, client=None) if setup_asset is not None else ""
         return LauncherUpdateCheckResult(
             update_available=newer,
             current_version=current_version,
@@ -206,6 +247,8 @@ def check_launcher_github_update(
             release=latest,
             exe_asset=exe_asset,
             expected_sha256=sha,
+            setup_asset=setup_asset,
+            expected_setup_sha256=setup_sha,
             etag=new_etag,
         )
     except Exception as exc:
@@ -254,7 +297,9 @@ def check_launcher_catalog_update(
     newer = is_newer_launcher_version(latest_ver, current_version)
     gh_rel = latest.to_github_release()
     exe_asset = pick_launcher_exe_asset(gh_rel)
+    setup_asset = pick_launcher_setup_asset(gh_rel)
     sha = str(getattr(latest, "sha256", "") or "").strip().lower()
+    setup_sha = str(getattr(latest, "installer_sha256", "") or "").strip().lower()
     return LauncherUpdateCheckResult(
         update_available=newer,
         current_version=current_version,
@@ -262,6 +307,8 @@ def check_launcher_catalog_update(
         release=gh_rel,
         exe_asset=exe_asset,
         expected_sha256=sha,
+        setup_asset=setup_asset,
+        expected_setup_sha256=setup_sha,
         etag=res.etag,
         not_modified=res.not_modified,
         all_releases=all_releases,
@@ -272,55 +319,101 @@ def check_launcher_catalog_update(
     )
 
 
+def _fetch_sha256_from_sums_url(
+    catalog_client: Any,
+    artifact_url: str,
+    asset_name: str,
+) -> str:
+    if not artifact_url or "/" not in artifact_url:
+        return ""
+    sums_url = artifact_url.rsplit("/", 1)[0] + f"/{LAUNCHER_SUMS_ASSET_NAME}"
+    try:
+        with tempfile.TemporaryDirectory(prefix="utl_sums_") as tmp_s:
+            sums_path = Path(tmp_s) / LAUNCHER_SUMS_ASSET_NAME
+            catalog_client.download_verified(
+                sums_url,
+                sums_path,
+                expected_sha256="",
+                require_sha256=False,
+            )
+            content = sums_path.read_text(encoding="utf-8", errors="replace")
+            found = _parse_sha256_for_asset(content, asset_name)
+            if not found:
+                lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+                if len(lines) == 1:
+                    m = re.match(r"^([0-9a-fA-F]{64})(?:\s|$)", lines[0])
+                    if m:
+                        found = m.group(1).lower()
+            return found
+    except Exception:
+        return ""
+
+
+def _resolve_updates_target_dir(dest_dir: Path | None = None) -> Path:
+    if dest_dir is not None:
+        target_dir = Path(dest_dir)
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            return target_dir
+        except OSError:
+            pass
+    try:
+        return get_updates_dir()
+    except OSError:
+        target_dir = Path(tempfile.gettempdir()) / "utl_updates"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        return target_dir
+
+
 def download_launcher_catalog_release(
     launcher_rel: Any,
     catalog_client: Any,
     dest_dir: Path | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    *,
+    prefer_installer: bool = True,
 ) -> tuple[bool, Path | None, UpdateBinaryInfo | None, str]:
-    """Download any launcher version from catalog.json with mandatory SHA-256 and PE verification."""
-    url = str(getattr(launcher_rel, "url", "") or "").strip()
-    sha = str(getattr(launcher_rel, "sha256", "") or "").strip().lower()
-    size = max(0, int(getattr(launcher_rel, "size", 0) or 0))
+    """Download a launcher release from catalog.json (preferring Setup.exe with fallback to portable .exe)."""
     ver = str(getattr(launcher_rel, "version", "") or "release").strip()
-    if not url:
-        return False, None, None, "В манифесте не указана ссылка на скачивание."
-    if not re.fullmatch(r"[0-9a-f]{64}", sha) and url.lower().endswith(f"/{LAUNCHER_EXE_ASSET_NAME.lower()}"):
-        sums_url = url.rsplit("/", 1)[0] + f"/{LAUNCHER_SUMS_ASSET_NAME}"
-        try:
-            with tempfile.TemporaryDirectory(prefix="utl_sums_") as tmp_s:
-                sums_path = Path(tmp_s) / LAUNCHER_SUMS_ASSET_NAME
-                catalog_client.download_verified(
-                    sums_url,
-                    sums_path,
-                    expected_sha256="",
-                    require_sha256=False,
-                )
-                content = sums_path.read_text(encoding="utf-8", errors="replace")
-                found = _parse_sha256_for_asset(content, LAUNCHER_EXE_ASSET_NAME)
-                if not found:
-                    lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
-                    if len(lines) == 1:
-                        m = re.match(r"^([0-9a-fA-F]{64})(?:\s|$)", lines[0])
-                        if m:
-                            found = m.group(1).lower()
-                if found:
-                    sha = found
-        except Exception:
-            pass
+    inst_url = str(getattr(launcher_rel, "installer_url", "") or "").strip()
+    inst_sha = str(getattr(launcher_rel, "installer_sha256", "") or "").strip().lower()
+    inst_size = max(0, int(getattr(launcher_rel, "installer_size", 0) or 0))
+
+    exe_url = str(getattr(launcher_rel, "url", "") or "").strip()
+    exe_sha = str(getattr(launcher_rel, "sha256", "") or "").strip().lower()
+    exe_size = max(0, int(getattr(launcher_rel, "size", 0) or 0))
+
+    use_installer = False
+    url = ""
+    sha = ""
+    size = 0
+
+    if prefer_installer and inst_url:
+        if not re.fullmatch(r"[0-9a-f]{64}", inst_sha):
+            inst_sha = _fetch_sha256_from_sums_url(catalog_client, inst_url, LAUNCHER_SETUP_ASSET_NAME)
+        if re.fullmatch(r"[0-9a-f]{64}", inst_sha):
+            use_installer = True
+            url, sha, size = inst_url, inst_sha, inst_size
+
+    if not use_installer:
+        if not exe_url:
+            return False, None, None, "В манифесте не указана ссылка на скачивание."
+        url, sha, size = exe_url, exe_sha, exe_size
+        if not re.fullmatch(r"[0-9a-f]{64}", sha) and url.lower().endswith(f"/{LAUNCHER_EXE_ASSET_NAME.lower()}"):
+            sha = _fetch_sha256_from_sums_url(catalog_client, url, LAUNCHER_EXE_ASSET_NAME)
+
     if not re.fullmatch(r"[0-9a-f]{64}", sha):
         return False, None, None, "В манифесте отсутствует корректный SHA-256 для этой версии."
 
-    target_dir = Path(dest_dir) if dest_dir is not None else (get_data_dir() / "updates")
-    try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        target_dir = Path(tempfile.gettempdir()) / "utl_updates"
-        target_dir.mkdir(parents=True, exist_ok=True)
-
+    target_dir = _resolve_updates_target_dir(dest_dir)
     safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", ver).strip("._") or "release"
-    dest_path = target_dir / f"UnifiedToolLauncher_{safe_tag}.exe"
+    filename = (
+        f"UnifiedToolLauncher_Setup_{safe_tag}.exe"
+        if use_installer
+        else f"UnifiedToolLauncher_{safe_tag}.exe"
+    )
+    dest_path = target_dir / filename
     try:
         catalog_client.download_verified(
             url,
@@ -353,31 +446,40 @@ def download_launcher_github_update(
     expected_sha256: str = "",
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    *,
+    setup_asset: Any = None,
+    expected_setup_sha256: str = "",
+    prefer_installer: bool = True,
 ) -> tuple[bool, Path | None, UpdateBinaryInfo | None, str]:
-    """Download a launcher release .exe from GitHub and verify SHA-256 and PE integrity."""
-    if release is None or exe_asset is None:
-        return False, None, None, "В релизе не найден файл UnifiedToolLauncher.exe."
+    """Download a launcher release from GitHub (preferring Setup.exe with fallback to portable .exe)."""
+    if release is None:
+        return False, None, None, "Релиз не найден."
 
-    sha = (expected_sha256 or "").strip().lower()
+    chosen_setup = setup_asset if setup_asset is not None else pick_launcher_setup_asset(release)
+    use_installer = bool(prefer_installer and chosen_setup is not None)
+    asset = chosen_setup if use_installer else exe_asset
+    if asset is None:
+        return False, None, None, "В релизе не найден файл UnifiedToolLauncher.exe или UnifiedToolLauncher_Setup.exe."
+
+    sha = (expected_setup_sha256 if use_installer else expected_sha256).strip().lower()
     if not sha:
-        sha = extract_launcher_expected_sha256(release, exe_asset, client=client)
+        sha = extract_launcher_expected_sha256(release, asset, client=client)
 
-    target_dir = Path(dest_dir) if dest_dir is not None else (get_data_dir() / "updates")
-    try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        target_dir = Path(tempfile.gettempdir()) / "utl_updates"
-        target_dir.mkdir(parents=True, exist_ok=True)
-
+    target_dir = _resolve_updates_target_dir(dest_dir)
     raw_tag = str(getattr(release, "tag_name", "") or "latest")
     safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_tag).strip("._") or "latest"
-    dest_path = target_dir / f"UnifiedToolLauncher_{safe_tag}.exe"
+    filename = (
+        f"UnifiedToolLauncher_Setup_{safe_tag}.exe"
+        if use_installer
+        else f"UnifiedToolLauncher_{safe_tag}.exe"
+    )
+    dest_path = target_dir / filename
 
     try:
         client.download_file(
-            exe_asset.download_url,
+            asset.download_url,
             dest_path,
-            expected_size=int(getattr(exe_asset, "size", 0) or 0),
+            expected_size=int(getattr(asset, "size", 0) or 0),
             expected_sha256=sha,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
@@ -564,6 +666,147 @@ def get_current_exe_backup_path(data_dir: Path | None = None) -> Path | None:
     return info["path"] if info is not None else None
 
 
+def backup_user_configs_before_update(
+    data_dir: Path | None = None,
+    version: str = APP_VERSION,
+) -> Path | None:
+    """Save settings/tools/profiles/scheduler configs and scripts listing into data\\backups\\."""
+    base = data_dir if data_dir is not None else get_data_dir()
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    safe_ver = re.sub(r"[^A-Za-z0-9._-]+", "_", str(version or APP_VERSION)).strip("._") or "unknown"
+    backup_dir = get_backups_dir(base) / f"pre_update_{ts}_v{safe_ver}"
+    try:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("settings.json", "tools.json", "profiles.json", "scheduler.json"):
+            src_f = base / fname
+            if src_f.is_file():
+                shutil.copy2(src_f, backup_dir / fname)
+        scripts_dir = get_scripts_dir(base)
+        script_files = sorted(
+            str(p.relative_to(scripts_dir))
+            for p in scripts_dir.rglob("*")
+            if p.is_file()
+        )
+        manifest = {
+            "version": str(version or APP_VERSION),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "data_dir": str(base),
+            "scripts": script_files,
+        }
+        (backup_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return backup_dir
+    except OSError:
+        return None
+
+
+def cleanup_stale_update_files(updates_dir: Path | None = None) -> int:
+    """Delete leftover downloaded installers, binaries, and helper .cmd files from updates dir."""
+    target = Path(updates_dir) if updates_dir is not None else get_updates_dir()
+    if not target.is_dir():
+        return 0
+    removed = 0
+    patterns = (
+        "UnifiedToolLauncher_Setup_*.exe",
+        "UnifiedToolLauncher_*.exe",
+        "utl_update_*.cmd",
+        "utl_self_update_*.cmd",
+        "pending_cleanup.txt",
+    )
+    for pat in patterns:
+        for item in target.glob(pat):
+            try:
+                if item.is_file():
+                    item.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+def launch_installer_self_update(
+    setup_exe_path: Path | str,
+    *,
+    app_dir: Path | None = None,
+    silent: bool = True,
+) -> tuple[bool, str]:
+    """Schedule silent Inno Setup upgrade over current <AppDir> via helper .cmd after this process exits."""
+    if not is_frozen():
+        return (
+            False,
+            "Автоматическое обновление через установщик доступно только в собранном UnifiedToolLauncher.exe.",
+        )
+    setup_path = Path(setup_exe_path).resolve()
+    if not setup_path.is_file():
+        return False, "Файл установщика не найден."
+
+    target_dir = Path(app_dir).resolve() if app_dir is not None else get_app_dir().resolve()
+    stage_current_launcher_backup(Path(sys.executable).resolve(), version=APP_VERSION)
+    backup_dir = backup_user_configs_before_update(version=APP_VERSION)
+
+    updates_dir = _resolve_updates_target_dir()
+    logs_dir = get_update_logs_dir()
+    update_log = logs_dir / "update.log"
+    error_log = logs_dir / "update_error.log"
+
+    pid = os.getpid()
+    fd, cmd_path_str = tempfile.mkstemp(prefix="utl_update_", suffix=".cmd", dir=str(updates_dir))
+    os.close(fd)
+    cmd_path = Path(cmd_path_str)
+
+    silent_flags = "/SILENT /SUPPRESSMSGBOXES" if silent else ""
+    script = f"""@echo off
+chcp 65001 >nul
+set /a WAIT_COUNT=0
+:waitloop
+tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul
+if not errorlevel 1 (
+    set /a WAIT_COUNT+=1
+    if %WAIT_COUNT% GEQ 15 goto runsetup
+    timeout /t 1 /nobreak >nul
+    goto waitloop
+)
+:runsetup
+set "_PYI_APPLICATION_HOME_DIR="
+set "_PYI_ARCHIVE_FILE="
+set "_PYI_PARENT_PROCESS_LEVEL="
+set "_PYI_SPLASH_IPC="
+set "QT_PLUGIN_PATH="
+"{setup_path}" {silent_flags} /CLOSEAPPLICATIONS /DIR="{target_dir}" /LOG="{update_log}"
+set "UPD_ERR=%ERRORLEVEL%"
+if "%UPD_ERR%"=="0" (
+    del /Q "{setup_path}" >nul 2>&1
+) else (
+    echo [%DATE% %TIME%] Setup failed with exit code %UPD_ERR%: "{setup_path}" >> "{error_log}"
+)
+del "%~f0" >nul 2>&1
+"""
+    try:
+        cmd_path.write_text(script, encoding="utf-8")
+        details = f"Setup: {setup_path.name}, DIR: {target_dir}"
+        if backup_dir is not None:
+            details += f", backup: {backup_dir.name}"
+        get_action_journal().log(
+            "self_update_installer",
+            f"Обновление лаунчера через Setup.exe (из {APP_VERSION})",
+            details,
+        )
+        subprocess.Popen(
+            ["cmd.exe", "/c", str(cmd_path)],
+            env=clean_child_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        return True, "Обновление через установщик запущено. Приложение сейчас закроется и обновится."
+    except Exception as exc:
+        cmd_path.unlink(missing_ok=True)
+        return False, f"Ошибка запуска установщика: {exc}"
+
+
 def launch_offline_self_update(new_exe_path: Path | str, *, is_rollback: bool = False) -> tuple[bool, str]:
     """Schedule replacement of the running .exe via temp .cmd after this process exits."""
     if not is_frozen():
@@ -579,6 +822,7 @@ def launch_offline_self_update(new_exe_path: Path | str, *, is_rollback: bool = 
 
     if not is_rollback:
         stage_current_launcher_backup(dst, version=APP_VERSION)
+        backup_user_configs_before_update(version=APP_VERSION)
 
     pid = os.getpid()
     fd, cmd_path_str = tempfile.mkstemp(prefix="utl_self_update_", suffix=".cmd")
