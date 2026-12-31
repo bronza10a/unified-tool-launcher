@@ -80,10 +80,9 @@ class TrayManager(QObject):
         quick_items = [
             (key, label)
             for key, label in (
-                ("sys_monitor", "Мониторинг системы"),
-                ("net_diag", "Диагностика сети"),
-                ("disk_sweep", "Очистка диска"),
-                ("disk_health", "Здоровье дисков"),
+                ("system_hub", "Система (Мониторинг)"),
+                ("net_diag", "Сеть"),
+                ("disks", "Диски"),
                 ("journal", "Журнал действий"),
             )
             if key not in self._disabled_sections

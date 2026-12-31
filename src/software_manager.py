@@ -14,7 +14,7 @@ from src.disk_sweep.quarantine import QuarantineManager
 from src.disk_sweep.safety import SafetyGuard
 from src.disk_sweep.storage import DiskSweepStorage
 from src.task_runner import run_subprocess_safe
-from src.win_utils import is_windows
+from src.win_utils import clean_child_env, is_windows
 
 
 @dataclass
@@ -115,7 +115,13 @@ def launch_uninstaller(program: InstalledProgram) -> tuple[bool, str]:
     if not cmd:
         return False, "Строка удаления не указана."
     try:
-        subprocess.Popen(cmd, shell=True)
+        subprocess.Popen(
+            cmd,
+            shell=True,
+            cwd=str(Path.home()),
+            env=clean_child_env(),
+            close_fds=True,
+        )
         get_action_journal().log(
             "software_uninstall",
             f"Запущено удаление: {program.name}",

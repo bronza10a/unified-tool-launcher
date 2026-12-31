@@ -8,7 +8,7 @@ import webbrowser
 from pathlib import Path
 from typing import Callable
 
-from PyQt6.QtCore import QEvent, QMetaObject, QTimer, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QMetaObject, QThreadPool, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QCloseEvent, QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
@@ -71,13 +71,14 @@ from src.storage import (
     save_settings,
     save_tools,
 )
-from src.theme_engine import ThemeEngine, generate_qss
+from src.theme_engine import ThemeEngine, _is_light, generate_qss
 from src.ui.card_popover import CardDropdownPopover
 from src.ui.flow_layout import FlowLayout
 from src.ui.frameless_window import FramelessBaseWindow
 from src.ui.sidebar import Sidebar
 from src.ui.tool_card import AddToolCard, CATEGORY_LABELS, ToolCard, ToolListRow
 from src.ui.tray_manager import TrayManager
+from src.ui.widgets import StyledMenu
 from src.win_utils import (
     allow_activate_message,
     is_admin,
@@ -208,15 +209,10 @@ class MainWindow(FramelessBaseWindow):
         self._views: dict[str, QWidget] = {}
         self._view_factories: dict[str, Callable[[], QWidget]] = {
             "profiles": self._create_profiles_view,
-            "sys_monitor": self._create_sys_monitor_view,
-            "startup": self._create_startup_view,
-            "software": self._create_software_view,
-            "disk_health": self._create_disk_health_view,
+            "disks": self._create_disks_hub_view,
             "net_diag": self._create_net_diag_view,
-            "disk_sweep": self._create_disk_sweep_view,
-            "scheduler": self._create_scheduler_view,
+            "system_hub": self._create_system_hub_view,
             "journal": self._create_journal_view,
-            "logs": self._create_logs_view,
             "settings": self._create_settings_view,
         }
 
@@ -229,6 +225,7 @@ class MainWindow(FramelessBaseWindow):
             self.settings.categories,
             self.body_widget,
             disabled_sections=self.settings.disabled_sections,
+            sidebar_cat_height=self.settings.sidebar_cat_height,
         )
         self.sidebar.nav_changed.connect(self._on_nav_changed)
         self.sidebar.add_category_requested.connect(self._add_category)
@@ -240,6 +237,7 @@ class MainWindow(FramelessBaseWindow):
         self.sidebar.all_sections_toggled.connect(self._on_sidebar_all_sections_toggled)
         self.sidebar.manage_sections_requested.connect(lambda: self.open_settings_section("sections"))
         self.sidebar.stop_all_requested.connect(self._stop_all)
+        self.sidebar.cat_height_changed.connect(self._on_sidebar_cat_height_changed)
         body_layout.addWidget(self.sidebar)
 
         self.stack = QStackedWidget(self.body_widget)
@@ -584,8 +582,7 @@ class MainWindow(FramelessBaseWindow):
         self.process_manager.start_monitoring()
         self._refresh_telemetry()
         self._telemetry_timer.start()
-        if self.settings.is_section_enabled("scheduler"):
-            self.scheduler.start()
+        self.scheduler.start()
         self._configure_github_timer()
         if self.settings.check_launcher_updates_on_start:
             self._launcher_startup_timer.start(3500)
@@ -605,20 +602,10 @@ class MainWindow(FramelessBaseWindow):
         v.set_data(self.profiles, self.tools)
         return v
 
-    def _create_logs_view(self) -> QWidget:
-        from src.ui.logs_view import LogsView
-
-        v = LogsView(self.stack)
-        v.clear_requested.connect(lambda: self.process_manager.clear_logs())
-        v.set_tools(self.tools)
-        for tid, level, line in self.process_manager.get_all_logs():
-            v.append_log(tid, level, line)
-        return v
-
     def _create_settings_view(self) -> QWidget:
         from src.ui.settings_view import SettingsView
 
-        v = SettingsView(self.theme_engine, self.settings, self.stack)
+        v = SettingsView(self.theme_engine, self.settings, self.stack, scheduler=self.scheduler)
         v.theme_updated.connect(self.apply_theme)
         v.settings_changed.connect(self._on_settings_changed)
         v.language_changed.connect(self._on_language_changed)
@@ -687,30 +674,29 @@ class MainWindow(FramelessBaseWindow):
         if sv is not None and hasattr(sv, "sync_disabled_sections"):
             sv.sync_disabled_sections(cleaned)
 
-        if "scheduler" in cleaned:
-            self.scheduler.stop()
-        elif not self._force_quit:
-            self.scheduler.start()
+        if "system_hub" in cleaned:
+            hub = self._views.get("system_hub")
+            if hub is not None and hasattr(hub, "set_window_active"):
+                hub.set_window_active(False)
 
-        if "sys_monitor" in cleaned:
-            mon = self._views.get("sys_monitor")
-            if mon is not None and hasattr(mon, "set_window_active"):
-                mon.set_window_active(False)
+    def _on_sidebar_cat_height_changed(self, height_px: int) -> None:
+        self.settings.sidebar_cat_height = max(72, min(800, int(height_px)))
+        self._settings_save_timer.start()
 
     def _create_net_diag_view(self) -> QWidget:
         from src.ui.net_diag_view import NetworkDiagnosticsView
 
         return NetworkDiagnosticsView(self.active_theme, self.stack)
 
-    def _create_disk_sweep_view(self) -> QWidget:
-        from src.ui.disk_sweep_view import DiskSweepView
+    def _create_disks_hub_view(self) -> QWidget:
+        from src.ui.hub_views import DisksHubView
 
-        return DiskSweepView(self.active_theme, parent=self.stack)
+        return DisksHubView(self.active_theme, parent=self.stack)
 
-    def _create_sys_monitor_view(self) -> QWidget:
-        from src.ui.system_monitor_view import SystemMonitorView
+    def _create_system_hub_view(self) -> QWidget:
+        from src.ui.hub_views import SystemHubView
 
-        v = SystemMonitorView(self.active_theme, poll_interval_ms=self.settings.poll_interval_ms, parent=self.stack)
+        v = SystemHubView(self.active_theme, poll_interval_ms=self.settings.poll_interval_ms, parent=self.stack)
         v.telemetry_updated.connect(self._on_sys_monitor_telemetry)
         return v
 
@@ -719,32 +705,12 @@ class MainWindow(FramelessBaseWindow):
         self._last_ram_pct = float(ram_pct)
         self._update_running_count()
 
-    def _create_startup_view(self) -> QWidget:
-        from src.ui.startup_view import StartupView
-
-        return StartupView(self.active_theme, parent=self.stack)
-
-    def _create_software_view(self) -> QWidget:
-        from src.ui.software_view import SoftwareView
-
-        return SoftwareView(self.active_theme, parent=self.stack)
-
-    def _create_disk_health_view(self) -> QWidget:
-        from src.ui.disk_health_view import DiskHealthView
-
-        return DiskHealthView(self.active_theme, parent=self.stack)
-
     def _create_journal_view(self) -> QWidget:
         from src.ui.journal_view import JournalView
 
         v = JournalView(self.active_theme, journal=self.journal, parent=self.stack)
         v.undo_completed.connect(self._on_journal_undo_completed)
         return v
-
-    def _create_scheduler_view(self) -> QWidget:
-        from src.ui.scheduler_view import SchedulerView
-
-        return SchedulerView(self.scheduler, self.active_theme, parent=self.stack)
 
     def _ensure_view(self, key: str) -> QWidget | None:
         if key in self._views:
@@ -829,7 +795,8 @@ class MainWindow(FramelessBaseWindow):
     def _on_journal_undo_completed(self, _entry_id: str, ok: bool, _msg: str) -> None:
         if not ok:
             return
-        sv = self._views.get("startup")
+        hub = self._views.get("system_hub")
+        sv = hub.get_view("startup") if hub is not None and hasattr(hub, "get_view") else None
         if sv is not None and hasattr(sv, "reload"):
             sv.reload()
 
@@ -963,22 +930,23 @@ class MainWindow(FramelessBaseWindow):
                 )
             )
         # 2. Navigation / pages
-        nav_targets = [
-            ("all", tr("nav.all")),
-            ("profiles", tr("nav.profiles")),
-            ("sys_monitor", tr("nav.monitor")),
-            ("startup", tr("nav.startup")),
-            ("software", tr("nav.software")),
-            ("disk_health", tr("nav.disk_health")),
-            ("net_diag", tr("nav.net_diag")),
-            ("disk_sweep", tr("nav.disk_sweep")),
-            ("scheduler", tr("nav.scheduler")),
-            ("journal", tr("nav.journal")),
-            ("logs", tr("nav.logs")),
-            ("settings", tr("nav.settings")),
+        nav_targets: list[tuple[str, str, str]] = [
+            ("all", tr("nav.all"), "all"),
+            ("profiles", tr("nav.profiles"), "profiles"),
+            ("disks", tr("nav.disks"), "disks"),
+            ("disk_sweep", f"{tr('nav.disks')} → {tr('nav.disk_sweep')}", "disks"),
+            ("disk_health", f"{tr('nav.disks')} → {tr('nav.disk_health')}", "disks"),
+            ("net_diag", tr("nav.net_diag"), "net_diag"),
+            ("system_hub", tr("nav.system_hub"), "system_hub"),
+            ("sys_monitor", f"{tr('nav.system_hub')} → {tr('nav.monitor')}", "system_hub"),
+            ("startup", f"{tr('nav.system_hub')} → {tr('nav.startup')}", "system_hub"),
+            ("software", f"{tr('nav.system_hub')} → {tr('nav.software')}", "system_hub"),
+            ("journal", tr("nav.journal"), "journal"),
+            ("scheduler", f"{tr('nav.settings')} → {tr('nav.scheduler')}", "settings"),
+            ("settings", tr("nav.settings"), "settings"),
         ]
-        for key, label in nav_targets:
-            if key != "all" and not self.settings.is_section_enabled(key):
+        for key, label, gate in nav_targets:
+            if gate != "all" and not self.settings.is_section_enabled(gate):
                 continue
             entries.append(
                 PaletteEntry(
@@ -987,7 +955,7 @@ class MainWindow(FramelessBaseWindow):
                     subtitle="Раздел",
                     category="Навигация",
                     keywords=key,
-                    callback=lambda k=key: self.sidebar.set_active(k, emit=True),
+                    callback=lambda k=key: self._on_nav_changed(k),
                 )
             )
         # 3. Quick actions
@@ -1041,9 +1009,20 @@ class MainWindow(FramelessBaseWindow):
         )
         self.set_glass_mode(self.settings.glass_enabled, self.settings.glass_opacity)
         app = QApplication.instance()
-        if app is not None and qss != self._last_qss:
-            self._last_qss = qss
-            app.setStyleSheet(qss)
+        if app is not None:
+            app.setProperty(
+                "_utl_menu_style",
+                {
+                    "bg_hex": theme.bg_card,
+                    "border_hex": theme.border_color,
+                    "radius": max(6, min(theme.border_radius, 12)),
+                    "glass_enabled": bool(self.settings.glass_enabled),
+                    "is_light": _is_light(theme.bg_window),
+                },
+            )
+            if qss != self._last_qss:
+                self._last_qss = qss
+                app.setStyleSheet(qss)
         for card in self._cards.values():
             card.set_theme(theme, animate=False)
         if self._add_card is not None:
@@ -1171,6 +1150,33 @@ class MainWindow(FramelessBaseWindow):
     # ---- navigation & search ----
     def _on_nav_changed(self, key: str) -> None:
         self.popover.close_popover(immediate=True)
+        if key == "scheduler":
+            self.open_settings_section("scheduler")
+            return
+        if key in ("disk_sweep", "disk_health"):
+            if not self.settings.is_section_enabled("disks"):
+                self.sidebar.set_active("all", emit=True)
+                return
+            hub = self._ensure_view("disks")
+            if hub is None:
+                return
+            if hasattr(hub, "open_tab"):
+                hub.open_tab(key)
+            self.sidebar.set_active("disks", emit=False)
+            self.stack.setCurrentWidget(hub)
+            return
+        if key in ("sys_monitor", "startup", "software"):
+            if not self.settings.is_section_enabled("system_hub"):
+                self.sidebar.set_active("all", emit=True)
+                return
+            hub = self._ensure_view("system_hub")
+            if hub is None:
+                return
+            if hasattr(hub, "open_tab"):
+                hub.open_tab(key)
+            self.sidebar.set_active("system_hub", emit=False)
+            self.stack.setCurrentWidget(hub)
+            return
         if key in self._view_factories:
             if not self.settings.is_section_enabled(key):
                 self.sidebar.set_active("all", emit=True)
@@ -1180,8 +1186,7 @@ class MainWindow(FramelessBaseWindow):
                 return
             if key == "profiles" and hasattr(view, "set_data"):
                 view.set_data(self.profiles, self.tools)
-            elif key == "logs" and hasattr(view, "set_tools"):
-                view.set_tools(self.tools)
+            self.sidebar.set_active(key, emit=False)
             self.stack.setCurrentWidget(view)
         else:
             self._current_category = key
@@ -1231,8 +1236,8 @@ class MainWindow(FramelessBaseWindow):
             self._rebuild_cards()
 
     def _refresh_telemetry(self) -> None:
-        mon = self._views.get("sys_monitor")
-        if mon is not None and self.stack.currentWidget() is mon:
+        hub = self._views.get("system_hub")
+        if hub is not None and self.stack.currentWidget() is hub:
             # SystemMonitorView drives TitleBar telemetry directly while open
             return
         try:
@@ -1385,18 +1390,11 @@ class MainWindow(FramelessBaseWindow):
         pv = self._views.get("profiles")
         if pv is not None and hasattr(pv, "set_data"):
             pv.set_data(self.profiles, self.tools)
-        lv = self._views.get("logs")
-        if lv is not None and hasattr(lv, "set_tools"):
-            lv.set_tools(self.tools)
 
     # ---- adding tools ----
     def _show_add_menu(self) -> None:
         sender = self.sender()
-        menu = QMenu(self)
-        menu.setWindowFlags(
-            menu.windowFlags() | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
-        )
-        menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        menu = StyledMenu(self)
         act_file = menu.addAction(tr("add.file"))
         act_custom = menu.addAction(tr("add.custom"))
         act_apps = menu.addAction(tr("add.apps"))
@@ -2044,9 +2042,7 @@ class MainWindow(FramelessBaseWindow):
         self._update_running_count()
 
     def _on_log_emitted(self, tool_id: str, level: str, line: str) -> None:
-        lv = self._views.get("logs")
-        if lv is not None and hasattr(lv, "append_log"):
-            lv.append_log(tool_id, level, line)
+        _ = (tool_id, level, line)
 
     def _on_profiles_changed(self, profiles: list[ProfileItem]) -> None:
         self.profiles = profiles
@@ -2067,9 +2063,9 @@ class MainWindow(FramelessBaseWindow):
         self.settings = settings
         self._settings_save_timer.start()
         self.process_manager.set_poll_interval(settings.poll_interval_ms)
-        mon = self._views.get("sys_monitor")
-        if mon is not None and hasattr(mon, "set_poll_interval"):
-            mon.set_poll_interval(settings.poll_interval_ms)
+        hub = self._views.get("system_hub")
+        if hub is not None and hasattr(hub, "set_poll_interval"):
+            hub.set_poll_interval(settings.poll_interval_ms)
         self._configure_github_timer()
         if (settings.glass_enabled, settings.glass_opacity) != prev_glass:
             self.apply_theme(self.active_theme)
@@ -2497,6 +2493,7 @@ class MainWindow(FramelessBaseWindow):
         )
         set_language(self.settings.language)
         self.sidebar.set_categories(self.settings.categories)
+        self.sidebar.set_cat_height(self.settings.sidebar_cat_height)
         self.sidebar.set_disabled_sections(self.settings.disabled_sections, emit_fallback=True)
         self.sidebar.retranslate()
         self.tray_manager.set_disabled_sections(self.settings.disabled_sections)
@@ -2504,10 +2501,7 @@ class MainWindow(FramelessBaseWindow):
         sv = self._views.get("settings")
         if sv is not None and hasattr(sv, "sync_disabled_sections"):
             sv.sync_disabled_sections(self.settings.disabled_sections)
-        if self.settings.is_section_enabled("scheduler"):
-            self.scheduler.start()
-        else:
-            self.scheduler.stop()
+        self.scheduler.start()
         pv = self._views.get("profiles")
         if pv is not None and hasattr(pv, "set_data"):
             pv.set_data(self.profiles, self.tools)
@@ -2564,6 +2558,7 @@ class MainWindow(FramelessBaseWindow):
                     pass
         self.process_manager.stop_monitoring()
         self.tray_manager.hide()
+        QThreadPool.globalInstance().waitForDone(1000)
 
     def _stop_all_and_exit(self) -> None:
         self._force_quit = True
@@ -2588,9 +2583,9 @@ class MainWindow(FramelessBaseWindow):
         if event.type() == QEvent.Type.WindowStateChange:
             minimized = bool(self.isMinimized())
             self.process_manager.set_background_mode(minimized or not self.isVisible())
-            mon = self._views.get("sys_monitor")
-            if mon is not None and hasattr(mon, "set_window_active"):
-                mon.set_window_active(not minimized and self.isVisible())
+            hub = self._views.get("system_hub")
+            if hub is not None and hasattr(hub, "set_window_active"):
+                hub.set_window_active(not minimized and self.isVisible())
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._force_quit:

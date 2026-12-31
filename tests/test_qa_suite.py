@@ -142,7 +142,7 @@ class TestGuiSmokeIsolated(unittest.TestCase):
                 with patch.dict(os.environ, {"UTL_DATA_DIR": tmp}, clear=False):
                     win = MainWindow()
                     try:
-                        # Switch through all category and management tabs
+                        # Switch through all category, hub, and management tabs
                         for key in (
                             "all",
                             "dpi",
@@ -150,15 +150,16 @@ class TestGuiSmokeIsolated(unittest.TestCase):
                             "games",
                             "other",
                             "profiles",
+                            "disks",
+                            "disk_sweep",
+                            "disk_health",
+                            "net_diag",
+                            "system_hub",
                             "sys_monitor",
                             "startup",
                             "software",
-                            "disk_health",
-                            "net_diag",
-                            "disk_sweep",
-                            "scheduler",
                             "journal",
-                            "logs",
+                            "scheduler",
                             "settings",
                             "all",
                         ):

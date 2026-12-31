@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 3, 0, 0),
-    prodvers=(2, 3, 0, 0),
+    filevers=(2, 4, 0, 0),
+    prodvers=(2, 4, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
         '040904B0',
         [
           StringStruct('CompanyName', 'Unified Tool Launcher'),
-          StringStruct('FileDescription', 'Unified Tool Launcher v2.3'),
-          StringStruct('FileVersion', '2.3.0.0'),
+          StringStruct('FileDescription', 'Unified Tool Launcher v2.4'),
+          StringStruct('FileVersion', '2.4.0.0'),
           StringStruct('InternalName', 'UnifiedToolLauncher'),
           StringStruct('OriginalFilename', 'UnifiedToolLauncher.exe'),
           StringStruct('ProductName', 'Unified Tool Launcher'),
-          StringStruct('ProductVersion', '2.3.0.0')
+          StringStruct('ProductVersion', '2.4.0.0')
         ]
       )
     ]),

@@ -76,6 +76,7 @@ from src.disk_sweep.scanner import DiskScanner, choose_duplicate_paths_to_remove
 from src.disk_sweep.storage import DiskSweepStorage
 from src.models import ThemeConfig
 from src.ui.flow_layout import FlowLayout
+from src.ui.widgets import StyledMenu
 from src.win_utils import open_in_explorer
 
 
@@ -432,7 +433,7 @@ class DiskSweepView(QWidget):
 
         btn_export = QPushButton("Экспорт ▾")
         btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
-        exp_menu = QMenu(self)
+        exp_menu = StyledMenu(self)
         exp_menu.addAction("Экспорт находок в CSV...").triggered.connect(lambda: self._export("csv"))
         exp_menu.addAction("Экспорт находок в JSON...").triggered.connect(lambda: self._export("json"))
         btn_export.setMenu(exp_menu)
@@ -2079,7 +2080,7 @@ class DiskSweepView(QWidget):
     def _show_path_menu(self, path: str, global_pos: QPoint) -> None:
         if not path:
             return
-        menu = QMenu(self)
+        menu = StyledMenu(self)
         menu.addAction("Открыть в Проводнике").triggered.connect(lambda: open_in_explorer(path))
         menu.addAction("Копировать путь").triggered.connect(lambda: QApplication.clipboard().setText(path))
         menu.addAction("Добавить в исключения").triggered.connect(lambda: self._quick_whitelist(path))

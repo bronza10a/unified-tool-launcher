@@ -1,9 +1,9 @@
-"""Left navigation sidebar with editable category filters and scrollable management sections."""
+"""Left navigation sidebar with resizable splitter between categories and management sections."""
 
 from __future__ import annotations
 
 from PyQt6.QtCore import QPoint, QRectF, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QIcon, QMouseEvent, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -22,26 +23,19 @@ from src.models import (
     CategoryItem,
     default_categories,
 )
+from src.ui.widgets import StyledMenu
 
 SECTION_ITEMS: list[tuple[str, str]] = [
     *MANAGEMENT_SECTIONS,
     ("settings", "nav.settings"),
 ]
 
-PRIMARY_SECTION_IDS: tuple[str, ...] = (
-    "profiles",
-    "sys_monitor",
-    "startup",
-    "software",
-    "net_diag",
-    "logs",
-)
-EXTRA_SECTION_IDS: tuple[str, ...] = (
-    "disk_health",
-    "disk_sweep",
-    "scheduler",
-    "journal",
-)
+
+class _PersistentCheckMenu(StyledMenu):
+    """StyledMenu that stays open when clicking checkable actions so multiple boxes can be toggled at once."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent, persistent_checks=True)
 
 
 def _make_nav_icon(key: str, color_hex: str = "#8A94A6") -> QIcon:
@@ -83,7 +77,7 @@ def _make_nav_icon(key: str, color_hex: str = "#8A94A6") -> QIcon:
         p.drawLine(3, 12, 13, 12)
         p.drawEllipse(QRectF(4.5, 3.0, 2.5, 2.5))
         p.drawEllipse(QRectF(9.5, 6.8, 2.5, 2.5))
-    elif key == "sys_monitor":
+    elif key in ("sys_monitor", "system_hub"):
         p.drawLine(2, 8, 5, 8)
         p.drawLine(5, 8, 7, 3)
         p.drawLine(7, 3, 9, 13)
@@ -101,11 +95,7 @@ def _make_nav_icon(key: str, color_hex: str = "#8A94A6") -> QIcon:
         p.drawEllipse(QRectF(2.5, 2.5, 11.0, 11.0))
         p.drawLine(3, 8, 13, 8)
         p.drawEllipse(QRectF(5.6, 2.5, 4.8, 11.0))
-    elif key == "logs":
-        p.drawLine(3, 5, 6, 8)
-        p.drawLine(6, 8, 3, 11)
-        p.drawLine(8, 11, 13, 11)
-    elif key in ("disk_health", "disk_sweep"):
+    elif key in ("disks", "disk_health", "disk_sweep"):
         p.drawRoundedRect(QRectF(2.5, 3.5, 11.0, 9.0), 1.8, 1.8)
         p.drawLine(3, 9, 13, 9)
         p.drawPoint(5, 11)
@@ -142,6 +132,7 @@ class Sidebar(QFrame):
     all_sections_toggled = pyqtSignal(bool)        # True=enable all, False=disable all
     manage_sections_requested = pyqtSignal()       # open Settings -> sections tab
     stop_all_requested = pyqtSignal()              # stop all running tools
+    cat_height_changed = pyqtSignal(int)           # top splitter pane height in px
 
     def __init__(
         self,
@@ -149,6 +140,7 @@ class Sidebar(QFrame):
         parent: QWidget | None = None,
         *,
         disabled_sections: list[str] | None = None,
+        sidebar_cat_height: int = 200,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("Sidebar")
@@ -164,6 +156,20 @@ class Sidebar(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 16, 12, 14)
         layout.setSpacing(6)
+
+        # Resizable vertical splitter between Categories and Management sections
+        self._splitter = QSplitter(Qt.Orientation.Vertical, self)
+        self._splitter.setObjectName("SidebarSplitter")
+        self._splitter.setChildrenCollapsible(False)
+        self._splitter.setHandleWidth(8)
+
+        # Top pane: Categories
+        cat_pane = QWidget(self._splitter)
+        cat_pane.setStyleSheet("background: transparent;")
+        cat_pane.setMinimumHeight(72)
+        cat_pane_layout = QVBoxLayout(cat_pane)
+        cat_pane_layout.setContentsMargins(0, 0, 0, 4)
+        cat_pane_layout.setSpacing(4)
 
         cat_header = QHBoxLayout()
         cat_header.setContentsMargins(0, 0, 0, 0)
@@ -190,17 +196,14 @@ class Sidebar(QFrame):
         self.manage_cat_btn.clicked.connect(self.manage_categories_requested.emit)
         cat_header.addWidget(self.manage_cat_btn)
 
-        layout.addLayout(cat_header)
-        layout.addSpacing(2)
+        cat_pane_layout.addLayout(cat_header)
 
-        # Scrollable category list
-        self._cat_scroll = QScrollArea(self)
+        self._cat_scroll = QScrollArea(cat_pane)
         self._cat_scroll.setWidgetResizable(True)
         self._cat_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._cat_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._cat_scroll.viewport().setAutoFillBackground(False)
         self._cat_scroll.viewport().setStyleSheet("background: transparent;")
-        self._cat_scroll.setMaximumHeight(220)
 
         self._cat_container = QWidget(self._cat_scroll)
         self._cat_container.setStyleSheet("background: transparent;")
@@ -208,13 +211,15 @@ class Sidebar(QFrame):
         self._cat_layout.setContentsMargins(0, 0, 0, 0)
         self._cat_layout.setSpacing(4)
         self._cat_scroll.setWidget(self._cat_container)
-        layout.addWidget(self._cat_scroll, 1)
+        cat_pane_layout.addWidget(self._cat_scroll, 1)
 
-        divider = QFrame()
-        divider.setObjectName("SidebarDivider")
-        divider.setFixedHeight(1)
-        layout.addWidget(divider)
-        layout.addSpacing(4)
+        # Bottom pane: Management sections (normal scrollable list)
+        sec_pane = QWidget(self._splitter)
+        sec_pane.setStyleSheet("background: transparent;")
+        sec_pane.setMinimumHeight(80)
+        sec_pane_layout = QVBoxLayout(sec_pane)
+        sec_pane_layout.setContentsMargins(0, 4, 0, 0)
+        sec_pane_layout.setSpacing(4)
 
         sys_header = QHBoxLayout()
         sys_header.setContentsMargins(0, 0, 0, 0)
@@ -243,10 +248,9 @@ class Sidebar(QFrame):
             )
         )
         sys_header.addWidget(self.manage_sec_btn)
-        layout.addLayout(sys_header)
+        sec_pane_layout.addLayout(sys_header)
 
-        # Scrollable management section list so small screens never clip items
-        self._sec_scroll = QScrollArea(self)
+        self._sec_scroll = QScrollArea(sec_pane)
         self._sec_scroll.setWidgetResizable(True)
         self._sec_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._sec_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -256,6 +260,7 @@ class Sidebar(QFrame):
         self._sec_scroll.customContextMenuRequested.connect(
             lambda pos: self._show_section_context_menu(None, self._sec_scroll, pos)
         )
+
         sec_container = QWidget(self._sec_scroll)
         sec_container.setStyleSheet("background: transparent;")
         sec_container.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -266,23 +271,8 @@ class Sidebar(QFrame):
         sec_layout.setContentsMargins(0, 0, 0, 0)
         sec_layout.setSpacing(4)
 
-        self._extra_expanded = False
-        self._extra_container = QWidget(sec_container)
-        self._extra_container.setStyleSheet("background: transparent;")
-        extra_layout = QVBoxLayout(self._extra_container)
-        extra_layout.setContentsMargins(8, 0, 0, 0)
-        extra_layout.setSpacing(4)
-
-        label_map = dict(MANAGEMENT_SECTIONS)
-        primary_ordered = [k for k in PRIMARY_SECTION_IDS if k in label_map]
-        extra_ordered = [k for k in EXTRA_SECTION_IDS if k in label_map]
-        # Any future section not explicitly placed goes into primary list
-        for k, _lk in MANAGEMENT_SECTIONS:
-            if k not in primary_ordered and k not in extra_ordered:
-                primary_ordered.append(k)
-
-        for key in primary_ordered:
-            btn = self._make_btn(key, tr(label_map[key]))
+        for key, label_key in MANAGEMENT_SECTIONS:
+            btn = self._make_btn(key, tr(label_key))
             btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             target = key if key in TOGGLEABLE_SECTION_IDS else None
             btn.customContextMenuRequested.connect(
@@ -292,28 +282,17 @@ class Sidebar(QFrame):
             self._buttons[key] = btn
             sec_layout.addWidget(btn)
 
-        self.extra_toggle_btn = QPushButton("")
-        self.extra_toggle_btn.setObjectName("SidebarMoreBtn")
-        self.extra_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.extra_toggle_btn.clicked.connect(self._toggle_extra_sections)
-        sec_layout.addWidget(self.extra_toggle_btn)
-
-        for key in extra_ordered:
-            btn = self._make_btn(key, tr(label_map[key]))
-            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            target = key if key in TOGGLEABLE_SECTION_IDS else None
-            btn.customContextMenuRequested.connect(
-                lambda pos, k=target, b=btn: self._show_section_context_menu(k, b, pos)
-            )
-            self._section_buttons[key] = btn
-            self._buttons[key] = btn
-            extra_layout.addWidget(btn)
-
-        self._extra_container.setVisible(False)
-        sec_layout.addWidget(self._extra_container)
         sec_layout.addStretch(1)
         self._sec_scroll.setWidget(sec_container)
-        layout.addWidget(self._sec_scroll, 2)
+        sec_pane_layout.addWidget(self._sec_scroll, 1)
+
+        self._splitter.addWidget(cat_pane)
+        self._splitter.addWidget(sec_pane)
+        self._splitter.setStretchFactor(0, 1)
+        self._splitter.setStretchFactor(1, 2)
+        self.set_cat_height(sidebar_cat_height)
+        self._splitter.splitterMoved.connect(self._on_splitter_moved)
+        layout.addWidget(self._splitter, 1)
 
         pinned_divider = QFrame()
         pinned_divider.setObjectName("SidebarDivider")
@@ -359,24 +338,19 @@ class Sidebar(QFrame):
         self.set_disabled_sections(disabled_sections or [])
         self.set_active("all", emit=False)
 
-    def _toggle_extra_sections(self) -> None:
-        self._extra_expanded = not self._extra_expanded
-        self._extra_container.setVisible(self._extra_expanded)
-        self._update_extra_toggle_label()
+    def _on_splitter_moved(self, _pos: int, _index: int) -> None:
+        sizes = self._splitter.sizes()
+        if sizes:
+            self.cat_height_changed.emit(max(72, int(sizes[0])))
 
-    def _update_extra_toggle_label(self) -> None:
-        enabled_extra = sum(
-            1 for k in EXTRA_SECTION_IDS
-            if k in self._section_buttons and k not in self._disabled_sections
-        )
-        self.extra_toggle_btn.setVisible(enabled_extra > 0)
-        if enabled_extra <= 0:
-            self._extra_container.setVisible(False)
-            return
-        if self._extra_expanded:
-            self.extra_toggle_btn.setText("▴ Свернуть")
-        else:
-            self.extra_toggle_btn.setText(f"▾ Ещё ({enabled_extra})")
+    def set_cat_height(self, height_px: int) -> None:
+        top = max(72, min(800, int(height_px)))
+        total = max(top + 120, self._splitter.height() or 480)
+        self._splitter.setSizes([top, max(80, total - top)])
+
+    def get_cat_height(self) -> int:
+        sizes = self._splitter.sizes()
+        return int(sizes[0]) if sizes else 200
 
     def retranslate(self) -> None:
         self.cat_label.setText(tr("sidebar.categories"))
@@ -389,7 +363,6 @@ class Sidebar(QFrame):
         if all_btn is not None:
             all_btn.setText(tr("nav.all"))
         self.status_summary.setText(tr("sidebar.active", count=self._last_running))
-        self._update_extra_toggle_label()
 
     def set_disabled_sections(self, disabled: list[str] | set[str], *, emit_fallback: bool = False) -> None:
         self._disabled_sections = {str(k) for k in disabled if str(k) in TOGGLEABLE_SECTION_IDS}
@@ -400,16 +373,11 @@ class Sidebar(QFrame):
         settings_btn = self._section_buttons.get("settings")
         if settings_btn is not None:
             settings_btn.setVisible(True)
-        self._update_extra_toggle_label()
         if self._current_key in self._disabled_sections:
             self.set_active("all", emit=emit_fallback)
 
     def _show_section_context_menu(self, target_key: str | None, anchor: QWidget, pos: QPoint) -> None:
-        menu = QMenu(self)
-        menu.setWindowFlags(
-            menu.windowFlags() | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
-        )
-        menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        menu = _PersistentCheckMenu(self)
         label_map = dict(MANAGEMENT_SECTIONS)
         if (
             target_key
@@ -420,20 +388,32 @@ class Sidebar(QFrame):
             act_hide.triggered.connect(lambda _c=False, k=target_key: self.section_toggled.emit(k, False))
             menu.addSeparator()
 
+        act_all_on = None
+        act_all_off = None
+
+        def _sync_bulk_actions() -> None:
+            if act_all_on is not None:
+                act_all_on.setEnabled(bool(self._disabled_sections))
+            if act_all_off is not None:
+                act_all_off.setEnabled(len(self._disabled_sections) < len(TOGGLEABLE_SECTION_IDS))
+
+        def _on_check_toggled(checked: bool, sec_key: str) -> None:
+            self.section_toggled.emit(sec_key, bool(checked))
+            _sync_bulk_actions()
+
         for sec_key, label_key in MANAGEMENT_SECTIONS:
             act = menu.addAction(tr(label_key))
             act.setCheckable(True)
             act.setChecked(sec_key not in self._disabled_sections)
-            act.triggered.connect(lambda checked, k=sec_key: self.section_toggled.emit(k, bool(checked)))
+            act.triggered.connect(lambda checked, k=sec_key: _on_check_toggled(checked, k))
 
         menu.addSeparator()
         act_all_on = menu.addAction(tr("sidebar.sections_enable_all"))
-        act_all_on.setEnabled(bool(self._disabled_sections))
         act_all_on.triggered.connect(lambda _c=False: self.all_sections_toggled.emit(True))
 
         act_all_off = menu.addAction(tr("sidebar.sections_disable_all"))
-        act_all_off.setEnabled(len(self._disabled_sections) < len(TOGGLEABLE_SECTION_IDS))
         act_all_off.triggered.connect(lambda _c=False: self.all_sections_toggled.emit(False))
+        _sync_bulk_actions()
 
         menu.addSeparator()
         act_cfg = menu.addAction(tr("sidebar.sections_open_settings"))
@@ -488,11 +468,7 @@ class Sidebar(QFrame):
             self.set_active("all", emit=False)
 
     def _show_category_context_menu(self, cat_id: str, btn: QPushButton, pos: QPoint) -> None:
-        menu = QMenu(self)
-        menu.setWindowFlags(
-            menu.windowFlags() | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
-        )
-        menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        menu = StyledMenu(self)
         if cat_id == "all":
             act_add = menu.addAction("Добавить категорию...")
             act_manage = menu.addAction("Управление категориями...")
@@ -518,10 +494,6 @@ class Sidebar(QFrame):
         menu.exec(btn.mapToGlobal(pos))
 
     def set_active(self, key: str, emit: bool = False) -> None:
-        if key in EXTRA_SECTION_IDS and not self._extra_expanded and key not in self._disabled_sections:
-            self._extra_expanded = True
-            self._extra_container.setVisible(True)
-            self._update_extra_toggle_label()
         self._current_key = key
         for k, btn in self._buttons.items():
             active = k == key

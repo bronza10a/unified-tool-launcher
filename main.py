@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import gc
+import os
 import sys
 import time
+from pathlib import Path
 
 _STARTUP_T0 = time.perf_counter()
 
@@ -72,7 +75,16 @@ def main() -> int:
         broadcast_activate_existing_window()
         return 0
 
-    from PyQt6.QtCore import QTimer, Qt
+    if getattr(sys, "frozen", False):
+        mei_dir = str(getattr(sys, "_MEIPASS", "") or "").rstrip("\\/").lower()
+        try:
+            cur_cwd = os.getcwd().rstrip("\\/").lower()
+            if mei_dir and (cur_cwd == mei_dir or cur_cwd.startswith(mei_dir + os.sep)):
+                os.chdir(str(Path(sys.executable).resolve().parent))
+        except OSError:
+            pass
+
+    from PyQt6.QtCore import QThreadPool, QTimer, Qt
     from PyQt6.QtWidgets import QApplication
 
     from src.logger import init_logging, install_global_exception_hooks, shutdown_logging
@@ -138,6 +150,19 @@ def main() -> int:
         return app.exec()
     finally:
         _cleanup_ipc()
+        try:
+            window.tray_manager.hide()
+            window.hide()
+            window.deleteLater()
+            app.processEvents()
+        except Exception:
+            pass
+        try:
+            QThreadPool.globalInstance().waitForDone(1000)
+        except Exception:
+            pass
+        del window
+        gc.collect()
 
 
 if __name__ == "__main__":

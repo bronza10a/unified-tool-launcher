@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QEasingCurve, QPoint, QRectF, QSize, QVariantAnimation, Qt
-from PyQt6.QtGui import QColor, QFontMetrics, QMouseEvent, QPainter, QPaintEvent
-from PyQt6.QtWidgets import QCheckBox, QSlider, QStyle, QStyleOptionSlider, QWidget
+from PyQt6.QtGui import QColor, QFontMetrics, QLinearGradient, QMouseEvent, QPainter, QPaintEvent, QPen
+from PyQt6.QtWidgets import QApplication, QCheckBox, QMenu, QSlider, QStyle, QStyleOptionSlider, QWidget
 
 
 def _lerp_color(c1: QColor, c2: QColor, t: float) -> QColor:
@@ -174,3 +174,76 @@ class SmoothSlider(QSlider):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+
+class StyledMenu(QMenu):
+    """Rounded popup menu that paints its own frosted/matte background reliably on Windows."""
+
+    def __init__(self, parent: QWidget | None = None, *, persistent_checks: bool = False) -> None:
+        super().__init__(parent)
+        self._persistent_checks = bool(persistent_checks)
+        self.setObjectName("StyledPopupMenu")
+        self.setWindowFlags(
+            self.windowFlags() | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._persistent_checks:
+            act = self.actionAt(event.pos())
+            if act is not None and act.isEnabled() and act.isCheckable():
+                act.trigger()
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        app = QApplication.instance()
+        meta = app.property("_utl_menu_style") if app is not None else None
+        if not isinstance(meta, dict):
+            meta = {}
+        bg_hex = str(meta.get("bg_hex") or "#232732")
+        border_hex = str(meta.get("border_hex") or "#323846")
+        radius = float(max(6, min(14, int(meta.get("radius", 10)))))
+        glass = bool(meta.get("glass_enabled", False))
+        is_light = bool(meta.get("is_light", False))
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+
+        bg = QColor(bg_hex)
+        if not bg.isValid():
+            bg = QColor("#232732")
+        bg.setAlpha(242 if glass else 255)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(rect, radius, radius)
+
+        if glass:
+            sheen = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.bottom())
+            if is_light:
+                sheen.setColorAt(0.0, QColor(255, 255, 255, 38))
+                sheen.setColorAt(0.4, QColor(255, 255, 255, 10))
+                sheen.setColorAt(1.0, QColor(0, 0, 0, 12))
+                rim = QColor(0, 0, 0, 55)
+            else:
+                sheen.setColorAt(0.0, QColor(255, 255, 255, 28))
+                sheen.setColorAt(0.45, QColor(255, 255, 255, 6))
+                sheen.setColorAt(1.0, QColor(0, 0, 0, 22))
+                rim = QColor(255, 255, 255, 68)
+            p.setBrush(sheen)
+            p.drawRoundedRect(rect, radius, radius)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(rim, 1.0))
+            p.drawRoundedRect(rect, radius, radius)
+        else:
+            bc = QColor(border_hex)
+            if not bc.isValid():
+                bc = QColor("#323846")
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(bc, 1.0))
+            p.drawRoundedRect(rect, radius, radius)
+        p.end()
+
+        super().paintEvent(event)

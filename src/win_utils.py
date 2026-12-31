@@ -326,9 +326,22 @@ def launch_deelevated(
         creation_flags = (
             subprocess.CREATE_NEW_CONSOLE if show_console else subprocess.CREATE_NO_WINDOW
         )
+    mei_base = str(getattr(sys, "_MEIPASS", "") or "").rstrip("\\/").lower()
+    if cwd:
+        try:
+            cwd_norm = str(Path(cwd).resolve()).lower()
+            if (mei_base and cwd_norm.startswith(mei_base)) or "\\_mei" in cwd_norm or "/_mei" in cwd_norm:
+                cwd = str(Path(sys.executable).resolve().parent) if getattr(sys, "frozen", False) else str(Path.home())
+        except OSError:
+            pass
+    elif getattr(sys, "frozen", False):
+        cwd = str(Path(sys.executable).resolve().parent)
+
     proc = subprocess.Popen(
         popen_args,
         cwd=cwd or None,
+        env=clean_child_env(),
+        close_fds=True,
         creationflags=creation_flags,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -429,6 +442,16 @@ def run_elevated(
     WAIT_TIMEOUT = 0x00000102
     ERROR_CANCELLED = 1223
 
+    mei_base = str(getattr(sys, "_MEIPASS", "") or "").rstrip("\\/").lower()
+    safe_cwd = cwd
+    if safe_cwd:
+        try:
+            cwd_norm = str(Path(safe_cwd).resolve()).lower()
+            if (mei_base and cwd_norm.startswith(mei_base)) or "\\_mei" in cwd_norm or "/_mei" in cwd_norm:
+                safe_cwd = str(Path(sys.executable).resolve().parent) if getattr(sys, "frozen", False) else str(Path.home())
+        except OSError:
+            pass
+
     sei = _SHELLEXECUTEINFOW()
     sei.cbSize = ctypes.sizeof(_SHELLEXECUTEINFOW)
     sei.fMask = SEE_MASK_NOCLOSEPROCESS
@@ -436,7 +459,7 @@ def run_elevated(
     sei.lpVerb = "runas"
     sei.lpFile = str(executable)
     sei.lpParameters = params or None
-    sei.lpDirectory = cwd or None
+    sei.lpDirectory = safe_cwd or None
     sei.nShow = SW_SHOWNORMAL if show_window else SW_HIDE
 
     shell32 = ctypes.windll.shell32
@@ -655,20 +678,34 @@ def allow_activate_message(hwnd: int) -> None:
         pass
 
 
-_PYI_ENV_PATH_KEYS = ("QT_PLUGIN_PATH", "QML2_IMPORT_PATH", "TCL_LIBRARY", "TK_LIBRARY")
+_PYI_ENV_PATH_KEYS = ("QT_PLUGIN_PATH", "QML2_IMPORT_PATH", "TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH")
 
 
 def clean_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     """Return a copy of the environment stripped of PyInstaller _PYI_*/_MEI* leakage."""
     src = base_env if base_env is not None else os.environ
+    mei_dir = str(getattr(sys, "_MEIPASS", "") or "").rstrip("\\/").lower()
     cleaned: dict[str, str] = {}
     for key, val in src.items():
         uk = key.upper()
         if uk.startswith("_PYI_") or uk.startswith("_MEIPASS"):
             continue
-        if uk in _PYI_ENV_PATH_KEYS and "_mei" in str(val).lower():
+        val_str = str(val)
+        if uk in _PYI_ENV_PATH_KEYS and ("_mei" in val_str.lower() or (mei_dir and mei_dir in val_str.lower())):
             continue
-        cleaned[key] = val
+        if uk == "PATH":
+            parts = val_str.split(os.pathsep)
+            kept: list[str] = []
+            for seg in parts:
+                seg_l = seg.strip().rstrip("\\/").lower()
+                if not seg_l:
+                    continue
+                if (mei_dir and (seg_l == mei_dir or seg_l.startswith(mei_dir + os.sep) or seg_l.startswith(mei_dir + "/"))) or "\\_mei" in seg_l or "/_mei" in seg_l:
+                    continue
+                kept.append(seg)
+            cleaned[key] = os.pathsep.join(kept)
+            continue
+        cleaned[key] = val_str
     return cleaned
 
 

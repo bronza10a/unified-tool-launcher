@@ -14,6 +14,7 @@ from typing import Any, Callable
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from src.logger import get_logger
+from src.win_utils import clean_child_env
 
 _log = get_logger("task_runner")
 
@@ -38,6 +39,8 @@ def _kill_proc_tree(pid: int) -> None:
                 ["taskkill", "/F", "/T", "/PID", str(pid)],
                 capture_output=True,
                 stdin=subprocess.DEVNULL,
+                env=clean_child_env(),
+                close_fds=True,
                 creationflags=subprocess.CREATE_NO_WINDOW,
                 timeout=4,
             )
@@ -62,6 +65,8 @@ def run_subprocess_safe(
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
+        env=clean_child_env(),
+        close_fds=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

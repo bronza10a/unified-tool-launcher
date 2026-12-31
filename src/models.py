@@ -26,15 +26,10 @@ CATEGORIES: list[tuple[str, str]] = [
 
 MANAGEMENT_SECTIONS: list[tuple[str, str]] = [
     ("profiles", "nav.profiles"),
-    ("sys_monitor", "nav.monitor"),
-    ("startup", "nav.startup"),
-    ("software", "nav.software"),
-    ("disk_health", "nav.disk_health"),
+    ("disks", "nav.disks"),
     ("net_diag", "nav.net_diag"),
-    ("disk_sweep", "nav.disk_sweep"),
-    ("scheduler", "nav.scheduler"),
+    ("system_hub", "nav.system_hub"),
     ("journal", "nav.journal"),
-    ("logs", "nav.logs"),
 ]
 TOGGLEABLE_SECTION_IDS: tuple[str, ...] = tuple(k for k, _ in MANAGEMENT_SECTIONS)
 
@@ -234,6 +229,7 @@ class AppSettings:
     recent_files: list[str] = field(default_factory=list)
     disabled_sections: list[str] = field(default_factory=list)
     check_launcher_updates_on_start: bool = True
+    sidebar_cat_height: int = 200
 
     def is_section_enabled(self, section_id: str) -> bool:
         if section_id == "settings":
@@ -268,6 +264,10 @@ class AppSettings:
             low_disk = max(1, min(500, int(data.get("notify_low_disk_gb", 10))))
         except (TypeError, ValueError):
             low_disk = 10
+        try:
+            sidebar_cat_h = max(72, min(800, int(data.get("sidebar_cat_height", 200))))
+        except (TypeError, ValueError):
+            sidebar_cat_h = 200
         lang = str(data.get("language") or "ru").lower()
         if lang not in ("ru", "en"):
             lang = "ru"
@@ -327,6 +327,7 @@ class AppSettings:
             recent_files=recent,
             disabled_sections=disabled_sections,
             check_launcher_updates_on_start=bool(data.get("check_launcher_updates_on_start", True)),
+            sidebar_cat_height=sidebar_cat_h,
         )
 
 

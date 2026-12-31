@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
+from src.win_utils import clean_child_env
 
 # База OUI для распознавания вендоров роутеров и сетевых устройств
 OUI_DATABASE = {
@@ -198,6 +199,8 @@ def run_cmd_ex(cmd: List[str], timeout: int = 15) -> Tuple[int, str, str]:
             cmd,
             capture_output=True,
             text=False,
+            env=clean_child_env(),
+            close_fds=True,
             timeout=timeout,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
@@ -224,6 +227,8 @@ def run_powershell_json(script: str, timeout: int = 8) -> Any:
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", wrapped],
             capture_output=True,
             text=False,
+            env=clean_child_env(),
+            close_fds=True,
             timeout=timeout,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )

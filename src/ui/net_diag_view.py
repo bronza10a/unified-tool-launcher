@@ -48,6 +48,7 @@ from PyQt6.QtWidgets import (
 from src.models import ThemeConfig
 from src.net_doctor import advisor, history_store, reporter, scanner, speedtest_engine, system_actions
 from src.ui.net_advanced_widget import NetAdvancedToolsWidget
+from src.ui.widgets import StyledMenu
 
 
 def _rgba(hex_color: str, alpha: int) -> QColor:
@@ -491,7 +492,7 @@ class NetworkDiagnosticsView(QWidget):
         self.btn_ncpa.clicked.connect(self._open_ncpa)
 
         self.btn_export = QPushButton("Экспорт ▾")
-        export_menu = QMenu(self)
+        export_menu = StyledMenu(self)
         export_menu.addAction("HTML-отчёт...").triggered.connect(lambda: self._export_report("html"))
         export_menu.addAction("Word-отчёт (.docx)...").triggered.connect(lambda: self._export_report("docx"))
         export_menu.addAction("JSON-данные...").triggered.connect(lambda: self._export_report("json"))
@@ -1883,7 +1884,9 @@ class NetworkDiagnosticsView(QWidget):
 
     def _open_ncpa(self) -> None:
         try:
-            subprocess.Popen(["ncpa.cpl"], shell=True)
+            from src.win_utils import clean_child_env
+
+            subprocess.Popen(["ncpa.cpl"], shell=True, env=clean_child_env(), close_fds=True)
         except Exception as exc:
             QMessageBox.warning(self, "Сеть", str(exc))
 

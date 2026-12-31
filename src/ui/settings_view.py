@@ -64,6 +64,7 @@ SETTINGS_SECTIONS: list[tuple[str, str]] = [
     ("appearance", "settings.tab.appearance"),
     ("system", "settings.tab.system"),
     ("sections", "settings.tab.sections"),
+    ("scheduler", "settings.tab.scheduler"),
     ("updates", "settings.tab.updates"),
     ("data_safety", "settings.tab.data_safety"),
 ]
@@ -145,10 +146,19 @@ class SettingsView(QWidget):
     _bg_result = pyqtSignal(str, bool, str)  # kind, ok, message
     _update_inspected = pyqtSignal(object)   # UpdateBinaryInfo
 
-    def __init__(self, theme_engine: ThemeEngine, settings: AppSettings, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        theme_engine: ThemeEngine,
+        settings: AppSettings,
+        parent: QWidget | None = None,
+        *,
+        scheduler=None,
+    ) -> None:
         super().__init__(parent)
         self._engine = theme_engine
         self._settings = settings
+        self._scheduler = scheduler
+        self._scheduler_view: QWidget | None = None
         self._current_theme: ThemeConfig = self._resolve_active_theme()
         self._color_buttons: dict[str, QPushButton] = {}
         self.section_buttons: dict[str, QPushButton] = {}
@@ -538,7 +548,7 @@ class SettingsView(QWidget):
 
         sec_hint = QLabel(
             "Отключённые функции скрываются из левого меню «Управление», меню трея и палитры команд (Ctrl+K), "
-            "а фоновые задачи (Планировщик / Мониторинг) ставятся на паузу. "
+            "а фоновый мониторинг ставится на паузу. "
             "Включать и отключать разделы можно также по ПКМ на любом пункте меню «Управление». "
             "Раздел «Темы и настройки» всегда остаётся доступным."
         )
@@ -578,7 +588,22 @@ class SettingsView(QWidget):
         sec_page_l.addWidget(sec_card)
         sec_page_l.addStretch(1)
 
-        # ---- Section 4: Updates ----
+        # ---- Section 4: Scheduler ----
+        sched_scroll, sched_page_l = _make_section_page()
+        self._section_pages["scheduler"] = sched_scroll
+        self.section_stack.addWidget(sched_scroll)
+        if self._scheduler is not None:
+            from src.ui.scheduler_view import SchedulerView
+
+            self._scheduler_view = SchedulerView(self._scheduler, self._current_theme, parent=sched_scroll)
+            sched_page_l.addWidget(self._scheduler_view)
+        else:
+            sched_ph = QLabel("Планировщик задач недоступен в этом контексте.")
+            sched_ph.setObjectName("PageSubtitle")
+            sched_page_l.addWidget(sched_ph)
+        sched_page_l.addStretch(1)
+
+        # ---- Section 5: Updates ----
         upd_scroll, upd_page_l = _make_section_page()
         self._section_pages["updates"] = upd_scroll
         self.section_stack.addWidget(upd_scroll)
@@ -838,6 +863,11 @@ class SettingsView(QWidget):
         self.set_active_section("appearance")
         self._rebuild_presets()
         self._sync_controls()
+
+    def set_theme(self, theme: ThemeConfig) -> None:
+        self._current_theme = theme
+        if self._scheduler_view is not None and hasattr(self._scheduler_view, "set_theme"):
+            self._scheduler_view.set_theme(theme)
 
     def current_section(self) -> str:
         return self._current_section

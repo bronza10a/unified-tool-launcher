@@ -478,41 +478,90 @@ class TestV2CoreAndStability(unittest.TestCase):
         legacy = AppSettings.from_dict({"active_theme_id": "soft_dark"})
         self.assertEqual(legacy.disabled_sections, [])
         self.assertTrue(legacy.check_launcher_updates_on_start)
+        self.assertEqual(legacy.sidebar_cat_height, 200)
 
         sanitized = AppSettings.from_dict(
             {
-                "disabled_sections": ["logs", "settings", "unknown_xyz", "logs", "sys_monitor"],
+                "disabled_sections": ["disks", "settings", "unknown_xyz", "disks", "system_hub", "logs"],
                 "check_launcher_updates_on_start": False,
+                "sidebar_cat_height": 340,
             }
         )
-        self.assertEqual(sanitized.disabled_sections, ["logs", "sys_monitor"])
+        self.assertEqual(sanitized.disabled_sections, ["disks", "system_hub"])
         self.assertTrue(sanitized.is_section_enabled("settings"))
-        self.assertFalse(sanitized.is_section_enabled("logs"))
+        self.assertFalse(sanitized.is_section_enabled("disks"))
         self.assertFalse(sanitized.check_launcher_updates_on_start)
+        self.assertEqual(sanitized.sidebar_cat_height, 340)
+
+        clamped = AppSettings.from_dict({"sidebar_cat_height": 10})
+        self.assertEqual(clamped.sidebar_cat_height, 72)
 
         app = QApplication.instance() or QApplication([])
         theme = BUILTIN_THEMES[0]
         app.setStyleSheet(generate_qss(theme))
 
-        # 2. Sidebar visibility & fallback
-        sb = Sidebar(disabled_sections=["sys_monitor", "logs"])
-        self.assertTrue(sb._section_buttons["sys_monitor"].isHidden())
-        self.assertTrue(sb._section_buttons["logs"].isHidden())
+        # Verify liquid glass mode produces matte high-opacity QMenu background
+        glass_qss = generate_qss(theme, glass_enabled=True, glass_opacity=0.60)
+        self.assertIn("QMenu {", glass_qss)
+        self.assertIn("rgba(", glass_qss)
+        self.assertIn("QSplitter#SidebarSplitter::handle:vertical", glass_qss)
+
+        # 2. Sidebar visibility, splitter, fallback, and persistent check menu
+        from PyQt6.QtCore import QPointF, Qt
+        from PyQt6.QtGui import QMouseEvent
+        from src.ui.sidebar import _PersistentCheckMenu
+
+        sb = Sidebar(disabled_sections=["system_hub", "disks"], sidebar_cat_height=260)
+        self.assertTrue(hasattr(sb, "_splitter"))
+        self.assertTrue(sb._section_buttons["system_hub"].isHidden())
+        self.assertTrue(sb._section_buttons["disks"].isHidden())
         self.assertFalse(sb._section_buttons["settings"].isHidden())
         self.assertFalse(sb._section_buttons["profiles"].isHidden())
+        self.assertNotIn("logs", sb._section_buttons)
+        self.assertNotIn("scheduler", sb._section_buttons)
         sb.set_active("profiles", emit=False)
-        sb.set_disabled_sections(["profiles", "sys_monitor", "logs"])
+        sb.set_disabled_sections(["profiles", "system_hub", "disks"])
         self.assertEqual(sb.current_key(), "all")
         self.assertTrue(sb._section_buttons["profiles"].isHidden())
         sb.set_disabled_sections([])
         self.assertFalse(sb._section_buttons["profiles"].isHidden())
+
+        # Persistent menu keeps open when triggering checkable action and paints matte surface
+        app.setProperty(
+            "_utl_menu_style",
+            {"bg_hex": theme.bg_card, "border_hex": theme.border_color, "radius": 10, "glass_enabled": True, "is_light": False},
+        )
+        menu = _PersistentCheckMenu(sb)
+        act = menu.addAction("Test Check")
+        act.setCheckable(True)
+        act.setChecked(True)
+        menu.show()
+        app.processEvents()
+        pix = menu.grab()
+        self.assertGreaterEqual(pix.toImage().pixelColor(pix.width() - 4, 4).alpha(), 200)
+        rect = menu.actionGeometry(act)
+        ev = QMouseEvent(
+            QMouseEvent.Type.MouseButtonRelease,
+            QPointF(rect.center()),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        menu.mouseReleaseEvent(ev)
+        self.assertFalse(act.isChecked())
+        self.assertTrue(menu.isVisible())
+        menu.close()
+        menu.deleteLater()
         sb.deleteLater()
 
-        # 3. SettingsView 5-section tabs, switch sync, and layout check across every tab
+        # 3. SettingsView 6-section tabs (with embedded Scheduler), switch sync, and layout check
+        from src.scheduler import TaskScheduler
+
         with tempfile.TemporaryDirectory() as tmp:
             te = ThemeEngine(Path(tmp) / "themes")
-            sv = SettingsView(te, AppSettings(disabled_sections=["journal"]))
-            sv.resize(980, 720)
+            sched = TaskScheduler(path=Path(tmp) / "sched.json")
+            sv = SettingsView(te, AppSettings(disabled_sections=["journal"]), scheduler=sched)
+            sv.resize(1080, 760)
             sv.show()
             app.processEvents()
 
@@ -520,6 +569,8 @@ class TestV2CoreAndStability(unittest.TestCase):
             sv.disabled_sections_changed.connect(lambda lst: emitted.append(list(lst)))
 
             self.assertEqual(list(sv.section_buttons.keys()), [k for k, _ in SETTINGS_SECTIONS])
+            self.assertIn("scheduler", sv.section_buttons)
+            self.assertIsNotNone(sv._scheduler_view)
             for sec_key, _lbl in SETTINGS_SECTIONS:
                 sv.set_active_section(sec_key)
                 app.processEvents()
@@ -568,10 +619,10 @@ class TestV2CoreAndStability(unittest.TestCase):
             sv.set_active_section("sections")
             app.processEvents()
             self.assertFalse(sv._section_switches["journal"].isChecked())
-            self.assertTrue(sv._section_switches["logs"].isChecked())
-            sv._section_switches["logs"].setChecked(False)
+            self.assertTrue(sv._section_switches["disks"].isChecked())
+            sv._section_switches["disks"].setChecked(False)
             self.assertTrue(emitted)
-            self.assertIn("logs", emitted[-1])
+            self.assertIn("disks", emitted[-1])
             self.assertIn("journal", emitted[-1])
 
             # Silent sync does not emit and updates internal _pos
@@ -586,6 +637,51 @@ class TestV2CoreAndStability(unittest.TestCase):
 
             sv.close()
             sv.deleteLater()
+
+        # 4. Hub views lazy loading & theme/cleanup forwarding
+        from src.ui.hub_views import DisksHubView, SystemHubView
+
+        disks_hub = DisksHubView(theme)
+        self.assertEqual(disks_hub.tabs.count(), 2)
+        self.assertIsNotNone(disks_hub.get_view("disk_sweep"))
+        self.assertIsNone(disks_hub.get_view("disk_health"))
+        disks_hub.open_tab("disk_health")
+        self.assertIsNotNone(disks_hub.get_view("disk_health"))
+        disks_hub.set_theme(BUILTIN_THEMES[1])
+        disks_hub.cleanup()
+        disks_hub.deleteLater()
+
+        sys_hub = SystemHubView(theme)
+        self.assertEqual(sys_hub.tabs.count(), 3)
+        self.assertIsNotNone(sys_hub.get_view("sys_monitor"))
+        self.assertIsNone(sys_hub.get_view("startup"))
+        sys_hub.open_tab("startup")
+        self.assertIsNotNone(sys_hub.get_view("startup"))
+        sys_hub.open_tab("software")
+        self.assertIsNotNone(sys_hub.get_view("software"))
+        sys_hub.set_window_active(False)
+        sys_hub.set_poll_interval(2000)
+        sys_hub.set_theme(BUILTIN_THEMES[1])
+        sys_hub.cleanup()
+        sys_hub.deleteLater()
+
+        # 5. clean_child_env strips _MEI* segments from PATH and PYTHONHOME/PYTHONPATH
+        from src.win_utils import clean_child_env
+
+        dirty_env = {
+            "PATH": r"C:\Windows\System32;C:\Users\u\AppData\Local\Temp\_MEI12345;C:\Tools",
+            "PYTHONPATH": r"C:\Users\u\AppData\Local\Temp\_MEI12345\lib",
+            "_MEIPASS2": r"C:\Users\u\AppData\Local\Temp\_MEI12345",
+            "_PYI_APPLICATION_HOME_DIR": r"C:\Users\u\AppData\Local\Temp\_MEI12345",
+            "KEEP_ME": "ok",
+        }
+        cleaned = clean_child_env(dirty_env)
+        self.assertNotIn("_MEIPASS2", cleaned)
+        self.assertNotIn("_PYI_APPLICATION_HOME_DIR", cleaned)
+        self.assertNotIn("PYTHONPATH", cleaned)
+        self.assertNotIn("_MEI12345", cleaned["PATH"])
+        self.assertIn(r"C:\Windows\System32", cleaned["PATH"])
+        self.assertEqual(cleaned["KEEP_ME"], "ok")
 
     def test_launcher_github_self_updater(self) -> None:
         from unittest.mock import MagicMock

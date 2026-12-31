@@ -795,7 +795,9 @@ del "%~f0" >nul 2>&1
         )
         subprocess.Popen(
             ["cmd.exe", "/c", str(cmd_path)],
+            cwd=str(target_dir),
             env=clean_child_env(),
+            close_fds=True,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -885,7 +887,9 @@ del "%~f0" >nul 2>&1
         )
         subprocess.Popen(
             ["cmd.exe", "/c", str(cmd_path)],
+            cwd=str(Path(sys.executable).resolve().parent),
             env=clean_child_env(),
+            close_fds=True,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

@@ -268,8 +268,10 @@ def generate_qss(
         card_bg = _hex_to_rgba(theme.bg_card, min(0.96, op + 0.10))
         card_hover_bg = _hex_to_rgba(theme.bg_card_hover, min(0.98, op + 0.14))
         input_bg = _hex_to_rgba(theme.bg_input, min(0.95, op + 0.08))
-        popover_bg = _hex_to_rgba(theme.bg_sidebar, min(0.96, max(0.84, op + 0.12)))
         is_light_win = _is_light(theme.bg_window)
+        menu_bg = _hex_to_rgba(theme.bg_card, min(0.98, max(0.94, op + 0.18)))
+        menu_border = _hex_to_rgba("#000000", 0.22) if is_light_win else _hex_to_rgba("#FFFFFF", 0.26)
+        popover_bg = menu_bg
         win_border = _hex_to_rgba("#000000", 0.16) if is_light_win else _hex_to_rgba("#FFFFFF", 0.22)
         card_border = _hex_to_rgba("#000000", 0.12) if is_light_win else _hex_to_rgba("#FFFFFF", 0.14)
         border_soft = _hex_to_rgba("#000000", 0.08) if is_light_win else _hex_to_rgba("#FFFFFF", 0.11)
@@ -279,6 +281,8 @@ def generate_qss(
         card_bg = theme.bg_card
         card_hover_bg = theme.bg_card_hover
         input_bg = theme.bg_input
+        menu_bg = theme.bg_sidebar
+        menu_border = theme.border_color
         popover_bg = theme.bg_sidebar
         win_border = theme.border_color
         card_border = theme.border_color
@@ -304,9 +308,9 @@ QWidget {{
 
 /* Tooltips */
 QToolTip {{
-    background-color: {popover_bg};
+    background-color: {menu_bg};
     color: {theme.text_primary};
-    border: 1px solid {card_border};
+    border: 1px solid {menu_border};
     border-radius: 6px;
     padding: 5px 9px;
     font-size: 12px;
@@ -686,8 +690,8 @@ QFrame#AddToolCard:hover {{
 
 /* Popover dropdown */
 QFrame#CardPopover {{
-    background-color: {popover_bg};
-    border: 1px solid {card_border};
+    background-color: {menu_bg};
+    border: 1px solid {menu_border};
     border-radius: {r_card}px;
 }}
 
@@ -893,8 +897,8 @@ QSpinBox::down-arrow:disabled {{
     border-top-color: {_hex_to_rgba(theme.text_secondary, 0.5)};
 }}
 QComboBox QAbstractItemView {{
-    background-color: {theme.bg_sidebar};
-    border: 1px solid {theme.border_color};
+    background-color: {menu_bg};
+    border: 1px solid {menu_border};
     color: {theme.text_primary};
     selection-background-color: {accent_soft};
     selection-color: {theme.text_primary};
@@ -1041,8 +1045,8 @@ QTreeWidget::item:hover {{
 
 /* Menu */
 QMenu {{
-    background-color: {popover_bg};
-    border: 1px solid {card_border};
+    background-color: {menu_bg};
+    border: 1px solid {menu_border};
     border-radius: {r_sm}px;
     padding: 5px;
 }}
@@ -1059,6 +1063,11 @@ QMenu::separator {{
     height: 1px;
     background-color: {border_soft};
     margin: 5px 8px;
+}}
+QMenu#StyledPopupMenu {{
+    background-color: transparent;
+    border: none;
+    padding: 6px;
 }}
 
 /* Scrollbars */
@@ -1227,6 +1236,15 @@ QSplitter::handle:horizontal {{
 }}
 QSplitter::handle:hover {{
     background-color: {accent_soft};
+}}
+QSplitter#SidebarSplitter::handle:vertical {{
+    height: 8px;
+    margin: 3px 10px;
+    background-color: {border_soft};
+    border-radius: 2px;
+}}
+QSplitter#SidebarSplitter::handle:vertical:hover {{
+    background-color: {theme.accent};
 }}
 
 /* Precision Dark redesign elements */

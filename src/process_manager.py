@@ -161,6 +161,15 @@ class ProcessManager(QObject):
             self._monitor.wait(1500)
             self._monitor = None
         self._reap_finished_popens()
+        with self._lock:
+            for proc in self._popen_handles:
+                for stream in (proc.stdout, proc.stderr, proc.stdin):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+            self._popen_handles.clear()
 
     def set_poll_interval(self, interval_ms: int) -> None:
         self.poll_interval_ms = max(500, min(15000, int(interval_ms)))
@@ -557,6 +566,7 @@ class ProcessManager(QObject):
                         cmd_args,
                         cwd=cwd,
                         env=clean_child_env(),
+                        close_fds=True,
                         creationflags=creation_flags,
                     )
                     self._track_popen(proc)
@@ -568,6 +578,7 @@ class ProcessManager(QObject):
                         cmd_args,
                         cwd=cwd,
                         env=clean_child_env(),
+                        close_fds=True,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         stdin=subprocess.DEVNULL,
@@ -608,6 +619,7 @@ class ProcessManager(QObject):
                         exe_cmd,
                         cwd=cwd,
                         env=clean_child_env(),
+                        close_fds=True,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL if not show_con else None,
                         stderr=subprocess.DEVNULL if not show_con else None,

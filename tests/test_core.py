@@ -601,7 +601,7 @@ class TestNetworkDiagnostics(unittest.TestCase):
         _ = QApplication.instance() or QApplication([])
         sb = Sidebar()
         self.assertIn("net_diag", sb._buttons)
-        self.assertEqual(sb._buttons["net_diag"].text(), "Диагностика сети")
+        self.assertEqual(sb._buttons["net_diag"].text(), "Сеть")
         sb.deleteLater()
 
         view = NetworkDiagnosticsView(BUILTIN_THEMES[0])
@@ -941,8 +941,12 @@ class TestDiskSweep(unittest.TestCase):
 
         _ = QApplication.instance() or QApplication([])
         sb = Sidebar()
-        self.assertIn("disk_sweep", sb._buttons)
-        self.assertEqual(sb._buttons["disk_sweep"].text(), "Очистка диска")
+        self.assertIn("disks", sb._buttons)
+        self.assertEqual(sb._buttons["disks"].text(), "Диски")
+        self.assertIn("system_hub", sb._buttons)
+        self.assertNotIn("logs", sb._buttons)
+        self.assertNotIn("scheduler", sb._buttons)
+        self.assertFalse(hasattr(sb, "extra_toggle_btn"))
         sb.deleteLater()
 
         with tempfile.TemporaryDirectory() as tmp:
