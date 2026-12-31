@@ -155,6 +155,7 @@ class _ProcessTableModel(QAbstractTableModel):
 class SystemMonitorView(QWidget):
     _sample_ready = pyqtSignal(object, object)  # SystemSnapshot, list[dict]
     _hw_ready = pyqtSignal(str, object)         # gpu_summary, temps
+    telemetry_updated = pyqtSignal(float, float)  # cpu_percent, ram_percent
 
     def __init__(self, theme: ThemeConfig, poll_interval_ms: int = 1500, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -354,6 +355,7 @@ class SystemMonitorView(QWidget):
                 snap.ram_percent,
                 f"{snap.ram_percent:.1f}% ({snap.ram_used_gb:.1f} / {snap.ram_total_gb:.1f} ГБ)",
             )
+            self.telemetry_updated.emit(snap.cpu_percent, snap.ram_percent)
             self.io_label.setText(
                 f"Диск: чтение {snap.disk_read_mb_s:.2f} МБ/с · запись {snap.disk_write_mb_s:.2f} МБ/с   |   "
                 f"Сеть: ↓ {snap.net_recv_mb_s:.2f} МБ/с · ↑ {snap.net_sent_mb_s:.2f} МБ/с"

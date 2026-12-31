@@ -97,7 +97,11 @@ class SystemMonitorCollector:
         now = time.monotonic()
         dt = max(0.2, now - self._last_time) if self._last_time > 0 else 1.0
 
-        per_core = [float(v) for v in psutil.cpu_percent(interval=None, percpu=True)]
+        is_first = self._last_time == 0.0
+        if is_first:
+            per_core = [float(v) for v in psutil.cpu_percent(interval=0.15, percpu=True)]
+        else:
+            per_core = [float(v) for v in psutil.cpu_percent(interval=None, percpu=True)]
         cpu_total = round(sum(per_core) / len(per_core), 1) if per_core else 0.0
 
         mem = psutil.virtual_memory()

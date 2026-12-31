@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -21,8 +22,8 @@ from PyQt6.QtWidgets import (
 from src.models import ThemeConfig, ToolItem, ToolStatus
 from src.scanner import parse_url_shortcut
 
-CARD_WIDTH = 216
-CARD_HEIGHT = 172
+CARD_WIDTH = 256
+CARD_HEIGHT = 148
 
 CATEGORY_LABELS = {
     "dpi": "DPI",
@@ -197,74 +198,86 @@ class ToolCard(QFrame):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # Top clickable area
+        # Top clickable area (landscape layout)
         self.body = QWidget(self)
         self.body.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         body_layout = QVBoxLayout(self.body)
-        body_layout.setContentsMargins(14, 14, 14, 10)
+        body_layout.setContentsMargins(16, 14, 14, 10)
         body_layout.setSpacing(6)
 
-        top_row = QHBoxLayout()
-        top_row.setSpacing(8)
-        self.icon_label = QLabel()
-        self.icon_label.setFixedSize(44, 44)
+        main_row = QHBoxLayout()
+        main_row.setContentsMargins(0, 0, 0, 0)
+        main_row.setSpacing(12)
+
+        self.icon_box = QFrame(self.body)
+        self.icon_box.setObjectName("ToolIconBox")
+        self.icon_box.setFixedSize(42, 42)
+        ib_layout = QVBoxLayout(self.icon_box)
+        ib_layout.setContentsMargins(0, 0, 0, 0)
+        ib_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.icon_label = QLabel(self.icon_box)
+        self.icon_label.setFixedSize(30, 30)
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        top_row.addWidget(self.icon_label)
+        ib_layout.addWidget(self.icon_label)
+        main_row.addWidget(self.icon_box, 0, Qt.AlignmentFlag.AlignTop)
 
-        top_row.addStretch(1)
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 1, 0, 0)
+        text_col.setSpacing(3)
 
-        badges_col = QVBoxLayout()
-        badges_col.setSpacing(4)
-        badges_col.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        self.name_label = QLabel(tool.name)
+        self.name_label.setObjectName("ToolName")
+        self.name_label.setWordWrap(False)
+        text_col.addWidget(self.name_label)
 
+        self.meta_label = QLabel(self._subtitle_text())
+        self.meta_label.setObjectName("ToolMeta")
+        text_col.addWidget(self.meta_label)
+
+        badges_row = QHBoxLayout()
+        badges_row.setContentsMargins(0, 4, 0, 0)
+        badges_row.setSpacing(5)
         badge_text = (
             category_label
             if category_label is not None
             else CATEGORY_LABELS.get(tool.category, tool.category or "Прочее")
         )
         self.cat_badge = QLabel(badge_text)
-        self.cat_badge.setObjectName("ToolMeta")
-        badges_col.addWidget(self.cat_badge, 0, Qt.AlignmentFlag.AlignRight)
+        self.cat_badge.setObjectName("ToolCatChip")
+        badges_row.addWidget(self.cat_badge, 0, Qt.AlignmentFlag.AlignLeft)
 
         self.admin_label = QLabel("UAC")
         self.admin_label.setObjectName("AdminBadge")
         self.admin_label.setVisible(tool.run_as_admin)
-        badges_col.addWidget(self.admin_label, 0, Qt.AlignmentFlag.AlignRight)
+        badges_row.addWidget(self.admin_label, 0, Qt.AlignmentFlag.AlignLeft)
 
         self.update_badge = QLabel("Каталог")
         self.update_badge.setObjectName("UpdateBadge")
         self.update_badge.setProperty("gh_state", "idle")
         self.update_badge.setVisible(tool.is_online_managed)
-        badges_col.addWidget(self.update_badge, 0, Qt.AlignmentFlag.AlignRight)
+        badges_row.addWidget(self.update_badge, 0, Qt.AlignmentFlag.AlignLeft)
+        badges_row.addStretch(1)
 
-        top_row.addLayout(badges_col)
-        body_layout.addLayout(top_row)
+        text_col.addLayout(badges_row)
+        main_row.addLayout(text_col, 1)
 
-        self.name_label = QLabel(tool.name)
-        self.name_label.setObjectName("ToolName")
-        self.name_label.setWordWrap(False)
-        body_layout.addWidget(self.name_label)
-
-        self.meta_label = QLabel(self._subtitle_text())
-        self.meta_label.setObjectName("ToolMeta")
-        body_layout.addWidget(self.meta_label)
-
+        body_layout.addLayout(main_row)
         body_layout.addStretch(1)
         root.addWidget(self.body, 1)
 
-        # Bottom status bar with v/^ toggle button
+        # Bottom integrated status strip with v/^ toggle button
         self.footer = QFrame(self)
         self.footer.setObjectName("ToolCardFooter")
-        self.footer.setFixedHeight(38)
+        self.footer.setFixedHeight(36)
         footer_layout = QHBoxLayout(self.footer)
-        footer_layout.setContentsMargins(12, 0, 6, 0)
+        footer_layout.setContentsMargins(16, 0, 8, 0)
         footer_layout.setSpacing(8)
 
         self.dot = StatusDot(self.footer)
         footer_layout.addWidget(self.dot)
 
         self.status_label = QLabel("Остановлено")
-        self.status_label.setObjectName("ToolMeta")
+        self.status_label.setObjectName("ToolStatusText")
         footer_layout.addWidget(self.status_label, 1)
 
         self.check_update_btn = QPushButton("↻ Обн.")
@@ -298,7 +311,7 @@ class ToolCard(QFrame):
         return "Файл не указан"
 
     def _refresh_icon(self) -> None:
-        pix = load_tool_icon(self.tool, self._theme.accent, size=44)
+        pix = load_tool_icon(self.tool, self._theme.accent, size=30)
         self.icon_label.setPixmap(pix)
 
     def update_tool(self, tool: ToolItem, category_label: str | None = None) -> None:
@@ -460,19 +473,34 @@ class ToolCard(QFrame):
         glow_color = QColor(color_hex)
 
         if glow_active:
-            alpha = self._theme.glow_intensity * (255 if self._hovered else 235)
-            blur = base_blur * (1.35 if self._hovered else 1.15)
+            alpha = self._theme.glow_intensity * (215 if self._hovered else 170)
+            blur = base_blur * (1.25 if self._hovered else 1.0)
         elif self._hovered:
             glow_color = QColor(self._theme.accent)
-            alpha = self._theme.glow_intensity * 225
-            blur = base_blur * 1.15
-        else:
-            glow_color = QColor(self._theme.accent)
             alpha = self._theme.glow_intensity * 135
-            blur = base_blur * 0.75
+            blur = base_blur * 0.9
+        else:
+            glow_color = QColor(0, 0, 0, 0)
+            alpha = 0.0
+            blur = 0.0
 
         glow_color.setAlpha(int(max(0, min(255, alpha))))
         return glow_color, blur
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._status == ToolStatus.STOPPED:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        bar_color = QColor(self._status_color())
+        bar_color.setAlpha(225)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(bar_color)
+        margin_y = 14
+        bar_h = max(24, self.height() - margin_y * 2)
+        painter.drawRoundedRect(1, margin_y, 3, bar_h, 1.5, 1.5)
+        painter.end()
 
     def _animate_glow_to(self, target_color: QColor, target_blur: float, animate: bool) -> None:
         self._glow_anim.stop()
@@ -643,4 +671,293 @@ class AddToolCard(QFrame):
             self.add_clicked.emit()
             event.accept()
             return
+        super().mousePressEvent(event)
+
+
+class ToolListRow(QFrame):
+    """Horizontal list-view row matching ToolCard's API and signals."""
+
+    toggle_requested = pyqtSignal(str)
+    expand_requested = pyqtSignal(str)
+    check_update_requested = pyqtSignal(str)
+
+    def __init__(
+        self,
+        tool: ToolItem,
+        theme: ThemeConfig,
+        parent: QWidget | None = None,
+        category_label: str | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.tool = tool
+        self._theme = theme
+        self._category_label = category_label
+        self._status = ToolStatus.STOPPED
+        self._detail = ""
+        self._expanded = False
+        self._hovered = False
+        self._gh_state = "idle"
+        self._gh_detail = ""
+        self.footer: QWidget = self  # reassigned to self.expand_btn below
+
+        self.setObjectName("ToolListRow")
+        self.setFixedHeight(58)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setProperty("status", self._status.value)
+        self.setProperty("hovered", False)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 8, 10, 8)
+        layout.setSpacing(12)
+
+        self.dot = StatusDot(self)
+        layout.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.icon_label = QLabel(self)
+        self.icon_label.setFixedSize(34, 34)
+        self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(1)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(6)
+
+        self.name_label = QLabel(tool.name)
+        self.name_label.setObjectName("ToolName")
+        title_row.addWidget(self.name_label)
+
+        self.admin_label = QLabel("UAC")
+        self.admin_label.setObjectName("AdminBadge")
+        self.admin_label.setVisible(tool.run_as_admin)
+        title_row.addWidget(self.admin_label)
+
+        self.update_badge = QLabel("Каталог")
+        self.update_badge.setObjectName("UpdateBadge")
+        self.update_badge.setProperty("gh_state", "idle")
+        self.update_badge.setVisible(tool.is_online_managed)
+        title_row.addWidget(self.update_badge)
+        title_row.addStretch(1)
+
+        text_col.addLayout(title_row)
+
+        self.meta_label = QLabel(self._subtitle_text())
+        self.meta_label.setObjectName("ToolMeta")
+        text_col.addWidget(self.meta_label)
+        layout.addLayout(text_col, 1)
+
+        badge_text = (
+            category_label
+            if category_label is not None
+            else CATEGORY_LABELS.get(tool.category, tool.category or "Прочее")
+        )
+        self.cat_badge = QLabel(badge_text)
+        self.cat_badge.setObjectName("ToolCatChip")
+        layout.addWidget(self.cat_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.status_label = QLabel("Остановлено")
+        self.status_label.setObjectName("ToolStatusText")
+        self.status_label.setMinimumWidth(90)
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.check_update_btn = QPushButton("↻ Git")
+        self.check_update_btn.setObjectName("CardUpdateBtn")
+        self.check_update_btn.setProperty("gh_state", "idle")
+        self.check_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.check_update_btn.setVisible(tool.is_online_managed)
+        self.check_update_btn.clicked.connect(lambda: self.check_update_requested.emit(self.tool.id))
+        layout.addWidget(self.check_update_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.quick_toggle_btn = QPushButton("Запуск")
+        self.quick_toggle_btn.setFixedWidth(84)
+        self.quick_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.quick_toggle_btn.clicked.connect(lambda: self.toggle_requested.emit(self.tool.id))
+        layout.addWidget(self.quick_toggle_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.expand_btn = QPushButton("v")
+        self.expand_btn.setObjectName("CardExpandBtn")
+        self.expand_btn.setToolTip("Показать действия")
+        self.expand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.expand_btn.clicked.connect(lambda: self.expand_requested.emit(self.tool.id))
+        layout.addWidget(self.expand_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.footer = self.expand_btn  # Anchor popover directly to v/^ button in List View
+
+        self._refresh_icon()
+        self.apply_github_visual_state(None)
+        self._apply_status_visuals()
+
+    def _subtitle_text(self) -> str:
+        if self.tool.entry_path:
+            name = Path(self.tool.entry_path).name
+            if len(self.tool.available_scripts) > 1:
+                return f"{name} (+{len(self.tool.available_scripts) - 1})"
+            return name
+        return "Файл не указан"
+
+    def _refresh_icon(self) -> None:
+        self.icon_label.setPixmap(load_tool_icon(self.tool, self._theme.accent, size=34))
+
+    def _status_color(self) -> str:
+        if self._status == ToolStatus.RUNNING:
+            return self._theme.status_running
+        if self._status == ToolStatus.ERROR:
+            return self._theme.status_error
+        if self._status in (ToolStatus.STARTING, ToolStatus.STOPPING):
+            return self._theme.status_pending
+        return self._theme.status_stopped
+
+    def _has_available_update(self) -> bool:
+        if not self.tool.is_online_managed or not self.tool.latest_available_version:
+            return False
+        cur = str(self.tool.installed_version or "").strip().lstrip("vV").strip()
+        lat = str(self.tool.latest_available_version or "").strip().lstrip("vV").strip()
+        return bool(lat) and lat != cur
+
+    def update_tool(self, tool: ToolItem, category_label: str | None = None) -> None:
+        self.tool = tool
+        if category_label is not None:
+            self._category_label = category_label
+        badge_text = (
+            category_label
+            if category_label is not None
+            else CATEGORY_LABELS.get(tool.category, tool.category or "Прочее")
+        )
+        self.name_label.setText(tool.name)
+        self.cat_badge.setText(badge_text)
+        self.admin_label.setVisible(tool.run_as_admin)
+        self.meta_label.setText(self._subtitle_text())
+        self.apply_github_visual_state(None)
+        self._refresh_icon()
+
+    def apply_github_visual_state(self, state: str | None = None, detail: str = "") -> None:
+        is_gh = self.tool.is_online_managed
+        self.update_badge.setVisible(is_gh)
+        self.check_update_btn.setVisible(is_gh)
+        if not is_gh:
+            return
+        if state is None:
+            if self._has_available_update():
+                resolved = "update_available"
+            elif self._gh_state in ("up_to_date", "error"):
+                resolved = self._gh_state
+            else:
+                resolved = "idle"
+        else:
+            resolved = state
+        self._gh_state = resolved
+        if detail:
+            self._gh_detail = detail
+
+        ver = self.tool.installed_version or "—"
+        latest = self.tool.latest_available_version or ""
+        if resolved == "checking":
+            badge_txt, btn_txt, enabled = "⟳ Проверка…", "⟳ …", False
+        elif resolved == "updating":
+            stage = detail or self._gh_detail or "Обновление…"
+            badge_txt, btn_txt, enabled = f"⬇ {stage}", "⬇ …", False
+        elif resolved == "update_available":
+            short_lat = latest[:12] + ("…" if len(latest) > 12 else "")
+            badge_txt, btn_txt, enabled = (f"⬆ {short_lat}" if short_lat else "⬆ Обновление"), "⬆ Обн.", True
+        elif resolved == "up_to_date":
+            badge_txt, btn_txt, enabled = "✓ Актуально", "↻ ✓", True
+        elif resolved == "error":
+            badge_txt, btn_txt, enabled = "⚠ Ошибка Git", "↻ !", True
+        else:
+            short_ver = ver[:10] + ("…" if len(ver) > 10 else "")
+            prefix = "CAT" if self.tool.source_type == "catalog" else "GH"
+            badge_txt = f"{prefix} · {short_ver}" if ver != "—" else ("Каталог" if prefix == "CAT" else "GitHub")
+            btn_txt, enabled = "↻ Git", True
+
+        self.update_badge.setText(badge_txt)
+        self.update_badge.setProperty("gh_state", resolved)
+        self.update_badge.style().unpolish(self.update_badge)
+        self.update_badge.style().polish(self.update_badge)
+        self.check_update_btn.setText(btn_txt)
+        self.check_update_btn.setEnabled(enabled)
+        self.check_update_btn.setProperty("gh_state", resolved)
+        self.check_update_btn.style().unpolish(self.check_update_btn)
+        self.check_update_btn.style().polish(self.check_update_btn)
+
+    def set_checking_update(self, checking: bool) -> None:
+        if checking:
+            self.apply_github_visual_state("checking")
+        else:
+            if self._gh_state == "checking":
+                self._gh_state = "idle"
+            self.apply_github_visual_state(None)
+
+    def set_updating_progress(self, updating: bool, text: str = "") -> None:
+        if updating:
+            self.apply_github_visual_state("updating", detail=text or "Обновление…")
+        else:
+            if self._gh_state == "updating":
+                self._gh_state = "idle"
+            self.apply_github_visual_state(None)
+
+    def set_status(self, status: ToolStatus, detail: str = "") -> None:
+        self._status = status
+        self._detail = detail
+        self._apply_status_visuals()
+
+    def set_theme(self, theme: ThemeConfig, animate: bool = False) -> None:
+        prev_accent = self._theme.accent
+        self._theme = theme
+        if theme.accent != prev_accent:
+            self._refresh_icon()
+        self._apply_status_visuals()
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._expanded = expanded
+        self.expand_btn.setText("^" if expanded else "v")
+
+    def _apply_status_visuals(self) -> None:
+        self.setProperty("status", self._status.value)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+        label = STATUS_LABELS.get(self._status, "Остановлено")
+        if self._status == ToolStatus.ERROR and self._detail:
+            label = self._detail
+        elif self._status == ToolStatus.RUNNING and self._detail:
+            label = f"Работает · {self._detail}"
+        self.status_label.setText(label)
+
+        is_running = self._status == ToolStatus.RUNNING
+        is_busy = self._status in (ToolStatus.STARTING, ToolStatus.STOPPING)
+        self.quick_toggle_btn.setText("..." if is_busy else ("Стоп" if is_running else "Запуск"))
+        self.quick_toggle_btn.setEnabled(not is_busy)
+
+        color_hex = self._status_color()
+        glow_active = self._status in (ToolStatus.RUNNING, ToolStatus.ERROR, ToolStatus.STARTING, ToolStatus.STOPPING)
+        self.dot.set_appearance(color_hex, glow_active)
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.setProperty("hovered", True)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.setProperty("hovered", False)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.RightButton:
+            self.expand_requested.emit(self.tool.id)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if not isinstance(child, QPushButton):
+                self.toggle_requested.emit(self.tool.id)
+                event.accept()
+                return
         super().mousePressEvent(event)

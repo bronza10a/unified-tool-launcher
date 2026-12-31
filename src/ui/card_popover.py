@@ -111,15 +111,44 @@ class CardDropdownPopover(QWidget):
         self._panel_layout.setContentsMargins(10, 10, 10, 10)
         self._panel_layout.setSpacing(4)
 
+        # Compact header showing tool name and active entry/script
+        header_box = QHBoxLayout()
+        header_box.setContentsMargins(4, 2, 4, 4)
+        header_box.setSpacing(8)
+        self._header_dot = QLabel("●")
+        self._header_dot.setStyleSheet("font-size: 10px; color: #596173;")
+        header_box.addWidget(self._header_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        header_text_col = QVBoxLayout()
+        header_text_col.setContentsMargins(0, 0, 0, 0)
+        header_text_col.setSpacing(1)
+        self.header_title = QLabel("")
+        self.header_title.setObjectName("PopoverTitle")
+        self.header_subtitle = QLabel("")
+        self.header_subtitle.setObjectName("PopoverSubtitle")
+        header_text_col.addWidget(self.header_title)
+        header_text_col.addWidget(self.header_subtitle)
+        header_box.addLayout(header_text_col, 1)
+        self._panel_layout.addLayout(header_box)
+
+        header_div = QFrame(self.panel)
+        header_div.setObjectName("SidebarDivider")
+        header_div.setFixedHeight(1)
+        self._panel_layout.addWidget(header_div)
+
+        # Primary Start/Stop + Restart row
+        primary_row = QHBoxLayout()
+        primary_row.setSpacing(4)
         self.btn_toggle = QPushButton("Запустить")
         self.btn_toggle.setObjectName("PopoverPrimaryBtn")
         self.btn_toggle.clicked.connect(self._on_toggle)
-        self._panel_layout.addWidget(self.btn_toggle)
+        primary_row.addWidget(self.btn_toggle, 1)
 
-        self.btn_restart = QPushButton("Перезапустить")
+        self.btn_restart = QPushButton("↻ Перезапуск")
         self.btn_restart.setObjectName("PopoverActionBtn")
+        self.btn_restart.setToolTip("Перезапустить инструмент")
         self.btn_restart.clicked.connect(self._on_restart)
-        self._panel_layout.addWidget(self.btn_restart)
+        primary_row.addWidget(self.btn_restart)
+        self._panel_layout.addLayout(primary_row)
 
         self.btn_location = QPushButton("Расположение файла")
         self.btn_location.setObjectName("PopoverActionBtn")
@@ -261,6 +290,17 @@ class CardDropdownPopover(QWidget):
         else:
             self.btn_processes.setText("Процессы")
 
+    def _sync_header_dot(self, status: ToolStatus) -> None:
+        if status == ToolStatus.RUNNING:
+            color = "#34D399"
+        elif status == ToolStatus.ERROR:
+            color = "#F87171"
+        elif status in (ToolStatus.STARTING, ToolStatus.STOPPING):
+            color = "#FBBF24"
+        else:
+            color = "#596173"
+        self._header_dot.setStyleSheet(f"font-size: 10px; color: {color};")
+
     def update_status(self, tool_id: str, status: ToolStatus, process_count: int | None = None) -> None:
         if self._tool is None or self._tool.id != tool_id:
             return
@@ -270,6 +310,7 @@ class CardDropdownPopover(QWidget):
         self.btn_toggle.setObjectName("PopoverDangerBtn" if running else "PopoverPrimaryBtn")
         self.btn_toggle.style().unpolish(self.btn_toggle)
         self.btn_toggle.style().polish(self.btn_toggle)
+        self._sync_header_dot(status)
         if process_count is not None:
             self._update_processes_btn(process_count)
 
@@ -301,6 +342,9 @@ class CardDropdownPopover(QWidget):
             self.setGeometry(parent.rect())
 
         running = status in (ToolStatus.RUNNING, ToolStatus.STARTING)
+        self.header_title.setText(tool.name)
+        self.header_subtitle.setText(Path(tool.entry_path).name if tool.entry_path else "Файл не указан")
+        self._sync_header_dot(status)
         self.btn_toggle.setText("Остановить" if running else "Запустить")
         self.btn_toggle.setObjectName("PopoverDangerBtn" if running else "PopoverPrimaryBtn")
         self.btn_toggle.style().unpolish(self.btn_toggle)
@@ -365,9 +409,16 @@ class CardDropdownPopover(QWidget):
         target_w = POPOVER_WIDTH
 
         bottom_left = self.mapFromGlobal(anchor_widget.mapToGlobal(QPoint(0, anchor_widget.height())))
+        bottom_right = self.mapFromGlobal(
+            anchor_widget.mapToGlobal(QPoint(anchor_widget.width(), anchor_widget.height()))
+        )
         top_left = self.mapFromGlobal(anchor_widget.mapToGlobal(QPoint(0, 0)))
 
-        x = bottom_left.x()
+        # In List View the anchor is the narrow v/^ button: right-align the popover under it.
+        if anchor_widget.width() < target_w // 2:
+            x = bottom_right.x() - target_w
+        else:
+            x = bottom_left.x()
         if x + target_w > self.width() - 12:
             x = max(12, self.width() - target_w - 12)
         if x < 12:

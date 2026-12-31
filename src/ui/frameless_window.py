@@ -25,7 +25,7 @@ class CustomTitleBar(QFrame):
     def __init__(self, parent_window: FramelessBaseWindow, title: str = "Unified Tool Launcher") -> None:
         super().__init__(parent_window)
         self.setObjectName("TitleBar")
-        self.setFixedHeight(44)
+        self.setFixedHeight(48)
         self._window = parent_window
         self._drag_offset: QPoint | None = None
 
@@ -52,13 +52,31 @@ class CustomTitleBar(QFrame):
         layout.addStretch(1)
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Поиск инструментов...")
+        self.search_input.setPlaceholderText("Поиск инструментов...  (Ctrl+K)")
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.setFixedWidth(220)
-        self.search_input.setFixedHeight(28)
+        self.search_input.setFixedWidth(260)
+        self.search_input.setFixedHeight(30)
         layout.addWidget(self.search_input)
 
         layout.addSpacing(8)
+
+        self.telemetry_active_lbl = QLabel("● 0")
+        self.telemetry_active_lbl.setObjectName("TelemetryPill")
+        self.telemetry_active_lbl.setProperty("active", False)
+        self.telemetry_active_lbl.setToolTip("Активных инструментов")
+        layout.addWidget(self.telemetry_active_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.telemetry_cpu_lbl = QLabel("CPU —%")
+        self.telemetry_cpu_lbl.setObjectName("TelemetryPill")
+        self.telemetry_cpu_lbl.setToolTip("Загрузка процессора")
+        layout.addWidget(self.telemetry_cpu_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.telemetry_ram_lbl = QLabel("RAM —%")
+        self.telemetry_ram_lbl.setObjectName("TelemetryPill")
+        self.telemetry_ram_lbl.setToolTip("Использование оперативной памяти")
+        layout.addWidget(self.telemetry_ram_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        layout.addSpacing(6)
 
         self.min_btn = QPushButton("—")
         self.min_btn.setObjectName("WinControlBtn")
@@ -84,6 +102,24 @@ class CustomTitleBar(QFrame):
 
     def set_icon_pixmap(self, pixmap: QPixmap) -> None:
         self.icon_label.setPixmap(pixmap)
+
+    def set_telemetry(
+        self,
+        active_count: int,
+        cpu_percent: float | None = None,
+        ram_percent: float | None = None,
+    ) -> None:
+        active = int(active_count)
+        self.telemetry_active_lbl.setText(f"● {active}")
+        is_active = active > 0
+        if self.telemetry_active_lbl.property("active") != is_active:
+            self.telemetry_active_lbl.setProperty("active", is_active)
+            self.telemetry_active_lbl.style().unpolish(self.telemetry_active_lbl)
+            self.telemetry_active_lbl.style().polish(self.telemetry_active_lbl)
+        if cpu_percent is not None:
+            self.telemetry_cpu_lbl.setText(f"CPU {cpu_percent:.1f}%")
+        if ram_percent is not None:
+            self.telemetry_ram_lbl.setText(f"RAM {ram_percent:.1f}%")
 
     def enterEvent(self, event: QEvent) -> None:
         if not self._window._resize_edge:
@@ -167,6 +203,7 @@ class FramelessBaseWindow(QWidget):
         self._container_layout.addWidget(self.title_bar)
 
         self.body_widget = QWidget(self.container)
+        self.body_widget.setStyleSheet("background: transparent;")
         self.body_widget.setMouseTracking(True)
         self.body_widget.setMinimumSize(0, 0)
         self._container_layout.addWidget(self.body_widget, 1)

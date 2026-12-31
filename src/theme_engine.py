@@ -12,6 +12,27 @@ from src.storage import atomic_write_json, load_theme_files, read_json_safe, sav
 
 BUILTIN_THEMES: list[ThemeConfig] = [
     ThemeConfig(
+        id="precision_dark",
+        name="Precision Dark",
+        is_builtin=True,
+        bg_window="#0D1016",
+        bg_sidebar="#090B10",
+        bg_card="#141821",
+        bg_card_hover="#1A1F2B",
+        bg_input="#0C0F14",
+        border_color="#202634",
+        text_primary="#F3F5F9",
+        text_secondary="#8A94A6",
+        accent="#6E8BFF",
+        status_running="#34D399",
+        status_stopped="#525B6E",
+        status_error="#F87171",
+        status_pending="#FBBF24",
+        border_radius=12,
+        glow_intensity=0.28,
+        glow_blur_radius=16,
+    ),
+    ThemeConfig(
         id="soft_dark",
         name="Soft Dark",
         is_builtin=True,
@@ -271,10 +292,12 @@ def generate_qss(
     scrollbar_bg = _hex_to_rgba(theme.text_secondary, 0.28)
     scrollbar_hover = _hex_to_rgba(theme.text_secondary, 0.52)
 
+    card_surface = card_bg
+
     return f"""
 /* Base */
 QWidget {{
-    font-family: "Segoe UI Variable Text", "Segoe UI", "Inter", sans-serif;
+    font-family: "Segoe UI Variable Text", "Segoe UI", sans-serif;
     font-size: 13px;
     color: {theme.text_primary};
 }}
@@ -400,22 +423,21 @@ QFrame#WindowContainer[win_maximized="true"] QFrame#Sidebar {{
 
 QPushButton#SidebarNavBtn {{
     background-color: transparent;
-    border: none;
-    border-left: 3px solid transparent;
-    border-radius: {r_sm}px;
-    padding: 9px 14px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 7px 10px;
     text-align: left;
     color: {theme.text_secondary};
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 500;
 }}
 QPushButton#SidebarNavBtn:hover {{
-    background-color: {theme.bg_card_hover};
+    background-color: {_hex_to_rgba(theme.text_primary, 0.05)};
     color: {theme.text_primary};
 }}
 QPushButton#SidebarNavBtn[active="true"] {{
     background-color: {accent_soft};
-    border-left: 3px solid {theme.accent};
+    border: 1px solid {_hex_to_rgba(theme.accent, 0.30)};
     color: {theme.text_primary};
     font-weight: 600;
 }}
@@ -445,14 +467,19 @@ QFrame#SidebarDivider {{
 }}
 
 /* Content pages */
-QWidget#ContentArea, QWidget#CardsScrollContent, QScrollArea {{
+QWidget#ContentArea, QWidget#CardsScrollContent, QScrollArea, QStackedWidget {{
     background-color: transparent;
     border: none;
 }}
+QScrollArea > QWidget > QWidget {{
+    background-color: transparent;
+}}
 
 QLabel#PageTitle {{
-    font-size: 21px;
+    font-family: "Segoe UI Variable Display", "Bahnschrift", "Segoe UI", sans-serif;
+    font-size: 24px;
     font-weight: 700;
+    letter-spacing: -0.4px;
     color: {theme.text_primary};
 }}
 
@@ -462,9 +489,31 @@ QLabel#PageSubtitle {{
 }}
 
 QLabel#SectionTitle {{
+    font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif;
     font-size: 14px;
     font-weight: 600;
     color: {theme.text_primary};
+}}
+
+QPushButton#HeaderGhostBtn {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 5px 9px;
+    min-height: 20px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: {theme.text_secondary};
+}}
+QPushButton#HeaderGhostBtn:hover {{
+    background-color: {_hex_to_rgba(theme.text_primary, 0.06)};
+    border-color: {border_soft};
+    color: {theme.text_primary};
+}}
+QPushButton#HeaderGhostBtn:disabled {{
+    background-color: transparent;
+    border-color: transparent;
+    color: {_hex_to_rgba(theme.status_running, 0.85)};
 }}
 
 /* Generic panels / cards */
@@ -476,28 +525,65 @@ QFrame#PanelCard {{
 
 /* Tool Card */
 QFrame#ToolCard {{
-    background-color: {card_bg};
-    border: 1.5px solid {card_border};
+    background: {card_surface};
+    border: 1px solid {card_border};
     border-radius: {r_card}px;
 }}
 QFrame#ToolCard[hovered="true"] {{
     background-color: {card_hover_bg};
+    border: 1px solid {_hex_to_rgba(theme.text_primary, 0.16)};
 }}
 QFrame#ToolCard[status="running"] {{
-    border: 1.5px solid {theme.status_running};
+    border: 1px solid {_hex_to_rgba(theme.status_running, 0.42)};
 }}
 QFrame#ToolCard[status="error"] {{
-    border: 1.5px solid {theme.status_error};
+    border: 1px solid {_hex_to_rgba(theme.status_error, 0.48)};
 }}
 QFrame#ToolCard[status="starting"], QFrame#ToolCard[status="stopping"] {{
-    border: 1.5px solid {theme.status_pending};
+    border: 1px solid {_hex_to_rgba(theme.status_pending, 0.48)};
+}}
+
+QFrame#ToolIconBox {{
+    background-color: transparent;
+    border: none;
+    border-radius: 10px;
+}}
+
+QLabel#ToolCatChip {{
+    background-color: {_hex_to_rgba(theme.text_primary, 0.04)};
+    border: 1px solid {border_soft};
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 10px;
+    font-weight: 600;
+    color: {theme.text_secondary};
 }}
 
 QFrame#ToolCardFooter {{
-    background-color: {theme.bg_input};
+    background-color: transparent;
     border-top: 1px solid {border_soft};
-    border-bottom-left-radius: {max(0, r_card - 2)}px;
-    border-bottom-right-radius: {max(0, r_card - 2)}px;
+    border-bottom-left-radius: {max(0, r_card - 1)}px;
+    border-bottom-right-radius: {max(0, r_card - 1)}px;
+}}
+
+/* Tool List Row (List View) */
+QFrame#ToolListRow {{
+    background-color: {card_bg};
+    border: 1px solid {card_border};
+    border-radius: {r_sm}px;
+}}
+QFrame#ToolListRow[hovered="true"] {{
+    background-color: {card_hover_bg};
+    border: 1px solid {_hex_to_rgba(theme.text_primary, 0.16)};
+}}
+QFrame#ToolListRow[status="running"] {{
+    border: 1px solid {_hex_to_rgba(theme.status_running, 0.50)};
+}}
+QFrame#ToolListRow[status="error"] {{
+    border: 1px solid {_hex_to_rgba(theme.status_error, 0.55)};
+}}
+QFrame#ToolListRow[status="starting"], QFrame#ToolListRow[status="stopping"] {{
+    border: 1px solid {_hex_to_rgba(theme.status_pending, 0.55)};
 }}
 
 QPushButton#CardExpandBtn {{
@@ -568,13 +654,22 @@ QPushButton#CardUpdateBtn[gh_state="error"]:hover {{
 }}
 
 QLabel#ToolName {{
-    font-size: 13px;
+    font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif;
+    font-size: 14px;
     font-weight: 600;
     color: {theme.text_primary};
 }}
 
 QLabel#ToolMeta {{
+    font-family: "Cascadia Mono", "Cascadia Code", "Consolas", monospace;
     font-size: 11px;
+    color: {theme.text_secondary};
+}}
+
+QLabel#ToolStatusText {{
+    font-family: "Cascadia Mono", "Cascadia Code", "Consolas", monospace;
+    font-size: 11px;
+    font-weight: 500;
     color: {theme.text_secondary};
 }}
 
@@ -1132,5 +1227,122 @@ QSplitter::handle:horizontal {{
 }}
 QSplitter::handle:hover {{
     background-color: {accent_soft};
+}}
+
+/* Precision Dark redesign elements */
+QLabel#TelemetryPill {{
+    font-family: "Cascadia Mono", "Cascadia Code", "Consolas", monospace;
+    background-color: {_hex_to_rgba(theme.text_primary, 0.05)};
+    border: 1px solid {border_soft};
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    color: {theme.text_secondary};
+}}
+QLabel#TelemetryPill[active="true"] {{
+    background-color: {_hex_to_rgba(theme.status_running, 0.14)};
+    border: 1px solid {_hex_to_rgba(theme.status_running, 0.36)};
+    color: {theme.status_running};
+}}
+
+QFrame#SidebarStatusCard {{
+    background-color: transparent;
+    border: none;
+    border-top: 1px solid {border_soft};
+    border-radius: 0px;
+}}
+
+QPushButton#SidebarStopAllBtn {{
+    background-color: {error_soft};
+    border: 1px solid {_hex_to_rgba(theme.status_error, 0.35)};
+    border-radius: 6px;
+    color: {theme.status_error};
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    min-height: 18px;
+}}
+QPushButton#SidebarStopAllBtn:hover {{
+    background-color: {_hex_to_rgba(theme.status_error, 0.28)};
+    border-color: {theme.status_error};
+}}
+
+QPushButton#SidebarMoreBtn {{
+    background-color: transparent;
+    border: none;
+    border-radius: {r_sm}px;
+    padding: 6px 14px;
+    text-align: left;
+    color: {theme.text_secondary};
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#SidebarMoreBtn:hover {{
+    background-color: {theme.bg_card_hover};
+    color: {theme.text_primary};
+}}
+
+QFrame#SegmentedControl {{
+    background-color: transparent;
+    border: 1px solid {border_soft};
+    border-radius: {r_sm}px;
+}}
+QPushButton#SegmentedBtn {{
+    background-color: transparent;
+    border: none;
+    border-radius: {max(4, r_sm - 3)}px;
+    padding: 4px 10px;
+    min-height: 20px;
+    font-size: 12px;
+    font-weight: 500;
+    color: {theme.text_secondary};
+}}
+QPushButton#SegmentedBtn:hover {{
+    color: {theme.text_primary};
+}}
+QPushButton#SegmentedBtn[active="true"] {{
+    background-color: {card_hover_bg};
+    color: {theme.text_primary};
+    font-weight: 600;
+}}
+
+QPushButton#FilterPillBtn {{
+    background-color: transparent;
+    border: 1px solid {border_soft};
+    border-radius: {r_sm}px;
+    padding: 5px 11px;
+    min-height: 20px;
+    font-size: 12px;
+    font-weight: 500;
+    color: {theme.text_secondary};
+}}
+QPushButton#FilterPillBtn:hover {{
+    border-color: {theme.border_color};
+    color: {theme.text_primary};
+}}
+QPushButton#FilterPillBtn:checked {{
+    background-color: {running_soft};
+    border: 1px solid {_hex_to_rgba(theme.status_running, 0.45)};
+    color: {theme.status_running};
+    font-weight: 600;
+}}
+
+QFrame#EmptyStateCard {{
+    background-color: transparent;
+    border: 1.5px dashed {card_border};
+    border-radius: {r_card}px;
+}}
+
+QLabel#PopoverTitle {{
+    font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: {theme.text_primary};
+}}
+QLabel#PopoverSubtitle {{
+    font-family: "Cascadia Mono", "Cascadia Code", "Consolas", monospace;
+    font-size: 11px;
+    color: {theme.text_secondary};
 }}
 """

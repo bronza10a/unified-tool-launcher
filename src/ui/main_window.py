@@ -76,7 +76,7 @@ from src.ui.card_popover import CardDropdownPopover
 from src.ui.flow_layout import FlowLayout
 from src.ui.frameless_window import FramelessBaseWindow
 from src.ui.sidebar import Sidebar
-from src.ui.tool_card import AddToolCard, CATEGORY_LABELS, ToolCard
+from src.ui.tool_card import AddToolCard, CATEGORY_LABELS, ToolCard, ToolListRow
 from src.ui.tray_manager import TrayManager
 from src.win_utils import (
     allow_activate_message,
@@ -193,12 +193,16 @@ class MainWindow(FramelessBaseWindow):
         self._register_scheduler_jobs()
         self.scheduler.job_finished.connect(self._on_scheduler_job_done)
 
-        self._cards: dict[str, ToolCard] = {}
+        self._cards: dict[str, ToolCard | ToolListRow] = {}
         self._add_card: AddToolCard | None = None
         self._gh_card_states: dict[str, tuple[str, str]] = {}
         self._last_qss: str = ""
         self._current_category = "all"
         self._search_text = ""
+        self._view_mode = "grid"
+        self._only_active = False
+        self._last_cpu_pct: float | None = None
+        self._last_ram_pct: float | None = None
 
         # Lazy view registry (P3: fast startup, heavy views created on first open)
         self._views: dict[str, QWidget] = {}
@@ -235,6 +239,7 @@ class MainWindow(FramelessBaseWindow):
         self.sidebar.section_toggled.connect(self._on_sidebar_section_toggled)
         self.sidebar.all_sections_toggled.connect(self._on_sidebar_all_sections_toggled)
         self.sidebar.manage_sections_requested.connect(lambda: self.open_settings_section("sections"))
+        self.sidebar.stop_all_requested.connect(self._stop_all)
         body_layout.addWidget(self.sidebar)
 
         self.stack = QStackedWidget(self.body_widget)
@@ -261,7 +266,8 @@ class MainWindow(FramelessBaseWindow):
         h_col.addWidget(self.page_subtitle)
         header_row.addLayout(h_col, 1)
 
-        self.launcher_update_btn = QPushButton(tr("header.check_launcher_update"))
+        self.launcher_update_btn = QPushButton("Обновление")
+        self.launcher_update_btn.setObjectName("HeaderGhostBtn")
         self.launcher_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.launcher_update_btn.setToolTip(
             "Проверить обновление самого лаунчера на GitHub (bronza10a/unified-tool-launcher)"
@@ -269,23 +275,25 @@ class MainWindow(FramelessBaseWindow):
         self.launcher_update_btn.clicked.connect(self._on_header_launcher_update_clicked)
         header_row.addWidget(self.launcher_update_btn)
 
-        self.gh_check_all_btn = QPushButton("↻ Проверить обновления")
+        self.gh_check_all_btn = QPushButton("Проверить")
+        self.gh_check_all_btn.setObjectName("HeaderGhostBtn")
         self.gh_check_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.gh_check_all_btn.setToolTip("Проверить обновления утилит из catalog.json")
         self.gh_check_all_btn.clicked.connect(lambda: self._run_github_update_check(manual=True))
         self.gh_check_all_btn.setVisible(any(t.is_online_managed for t in self.tools))
         header_row.addWidget(self.gh_check_all_btn)
 
-        self.data_dir_btn = QPushButton("📁 Папка data")
+        self.data_dir_btn = QPushButton("data\\")
+        self.data_dir_btn.setObjectName("HeaderGhostBtn")
         self.data_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.data_dir_btn.setToolTip("Проверить, создать или выбрать вручную папку данных data\\")
         self.data_dir_btn.clicked.connect(self._open_data_dir_dialog)
         header_row.addWidget(self.data_dir_btn)
 
-        self.admin_btn = QPushButton("🛡 Админ" if is_admin() else "🛡 От админа")
+        self.admin_btn = QPushButton("Админ" if is_admin() else "От админа")
+        self.admin_btn.setObjectName("HeaderGhostBtn")
         self.admin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         if is_admin():
-            self.admin_btn.setObjectName("SuccessBtn")
             self.admin_btn.setEnabled(False)
             self.admin_btn.setToolTip("Лаунчер уже запущен с правами администратора")
         else:
@@ -293,7 +301,8 @@ class MainWindow(FramelessBaseWindow):
             self.admin_btn.clicked.connect(self._relaunch_as_admin)
         header_row.addWidget(self.admin_btn)
 
-        self.palette_btn = QPushButton(tr("header.command_palette"))
+        self.palette_btn = QPushButton("⌘K")
+        self.palette_btn.setObjectName("HeaderGhostBtn")
         self.palette_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.palette_btn.setToolTip("Быстрый поиск команд, инструментов и файлов (Ctrl+K)")
         self.palette_btn.clicked.connect(self.open_command_palette)
@@ -371,14 +380,124 @@ class MainWindow(FramelessBaseWindow):
 
         self.cards_scroll = QScrollArea(self.grid_page)
         self.cards_scroll.setWidgetResizable(True)
+        self.cards_scroll.viewport().setAutoFillBackground(False)
+        self.cards_scroll.viewport().setStyleSheet("background: transparent;")
         self.cards_scroll.verticalScrollBar().valueChanged.connect(lambda: self.popover.close_popover())
+
+        # Compact filter & view switcher toolbar
+        toolbar_row = QHBoxLayout()
+        toolbar_row.setContentsMargins(0, 0, 0, 0)
+        toolbar_row.setSpacing(8)
+
+        self.only_active_btn = QPushButton("● Только активные")
+        self.only_active_btn.setObjectName("FilterPillBtn")
+        self.only_active_btn.setCheckable(True)
+        self.only_active_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.only_active_btn.toggled.connect(self._on_only_active_toggled)
+        toolbar_row.addWidget(self.only_active_btn)
+
+        self.tools_count_lbl = QLabel("")
+        self.tools_count_lbl.setObjectName("PageSubtitle")
+        toolbar_row.addWidget(self.tools_count_lbl)
+
+        toolbar_row.addStretch(1)
+
+        seg_frame = QFrame(self.grid_page)
+        seg_frame.setObjectName("SegmentedControl")
+        seg_l = QHBoxLayout(seg_frame)
+        seg_l.setContentsMargins(3, 3, 3, 3)
+        seg_l.setSpacing(2)
+
+        self.view_grid_btn = QPushButton("Плитки")
+        self.view_grid_btn.setObjectName("SegmentedBtn")
+        self.view_grid_btn.setProperty("active", True)
+        self.view_grid_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.view_grid_btn.clicked.connect(lambda: self._set_view_mode("grid"))
+        seg_l.addWidget(self.view_grid_btn)
+
+        self.view_list_btn = QPushButton("Список")
+        self.view_list_btn.setObjectName("SegmentedBtn")
+        self.view_list_btn.setProperty("active", False)
+        self.view_list_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.view_list_btn.clicked.connect(lambda: self._set_view_mode("list"))
+        seg_l.addWidget(self.view_list_btn)
+
+        toolbar_row.addWidget(seg_frame)
+
+        self.header_add_btn = QPushButton("+ Добавить")
+        self.header_add_btn.setObjectName("AccentBtn")
+        self.header_add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header_add_btn.clicked.connect(self._show_add_menu)
+        toolbar_row.addWidget(self.header_add_btn)
+
+        gp_layout.addLayout(toolbar_row)
+
+        # Scroll content holds stacked grid / list / empty pages
+        self.cards_mode_stack = QStackedWidget()
+        self.cards_mode_stack.setObjectName("CardsScrollContent")
+        self.cards_mode_stack.setStyleSheet("background: transparent;")
 
         self.cards_container = QWidget()
         self.cards_container.setObjectName("CardsScrollContent")
-        self.cards_flow = FlowLayout(self.cards_container, margin=20, h_spacing=22, v_spacing=22)
-        self.cards_scroll.setWidget(self.cards_container)
+        self.cards_flow = FlowLayout(self.cards_container, margin=12, h_spacing=18, v_spacing=18)
+        self.cards_mode_stack.addWidget(self.cards_container)
+
+        self.list_container = QWidget()
+        self.list_container.setObjectName("CardsScrollContent")
+        self.list_layout = QVBoxLayout(self.list_container)
+        self.list_layout.setContentsMargins(6, 6, 6, 12)
+        self.list_layout.setSpacing(8)
+        self.cards_mode_stack.addWidget(self.list_container)
+
+        self.empty_container = QWidget()
+        self.empty_container.setObjectName("CardsScrollContent")
+        empty_outer = QVBoxLayout(self.empty_container)
+        empty_outer.setContentsMargins(12, 24, 12, 24)
+        empty_card = QFrame(self.empty_container)
+        empty_card.setObjectName("EmptyStateCard")
+        ec_layout = QVBoxLayout(empty_card)
+        ec_layout.setContentsMargins(32, 40, 32, 40)
+        ec_layout.setSpacing(10)
+        ec_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.empty_title_lbl = QLabel("Ничего не найдено")
+        self.empty_title_lbl.setObjectName("SectionTitle")
+        self.empty_title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ec_layout.addWidget(self.empty_title_lbl)
+
+        self.empty_sub_lbl = QLabel("Добавьте инструмент или сбросьте фильтры поиска.")
+        self.empty_sub_lbl.setObjectName("PageSubtitle")
+        self.empty_sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_sub_lbl.setWordWrap(True)
+        ec_layout.addWidget(self.empty_sub_lbl)
+
+        ec_btns = QHBoxLayout()
+        ec_btns.setSpacing(8)
+        ec_btns.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_add_btn = QPushButton("+ Добавить инструмент")
+        self.empty_add_btn.setObjectName("AccentBtn")
+        self.empty_add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.empty_add_btn.clicked.connect(self._show_add_menu)
+        ec_btns.addWidget(self.empty_add_btn)
+
+        self.empty_reset_btn = QPushButton("Сбросить фильтры")
+        self.empty_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.empty_reset_btn.clicked.connect(self._reset_tool_filters)
+        ec_btns.addWidget(self.empty_reset_btn)
+        ec_layout.addLayout(ec_btns)
+
+        empty_outer.addWidget(empty_card)
+        empty_outer.addStretch(1)
+        self.cards_mode_stack.addWidget(self.empty_container)
+
+        self.cards_scroll.setWidget(self.cards_mode_stack)
         gp_layout.addWidget(self.cards_scroll, 1)
         self.stack.addWidget(self.grid_page)
+
+        # Lightweight title-bar telemetry timer
+        self._telemetry_timer = QTimer(self)
+        self._telemetry_timer.setInterval(3000)
+        self._telemetry_timer.timeout.connect(self._refresh_telemetry)
 
         # Overlay popover for card actions
         self.popover = CardDropdownPopover(self.container)
@@ -463,6 +582,8 @@ class MainWindow(FramelessBaseWindow):
         if self.settings.hotkey_enabled:
             self.hotkey_manager.register(self.settings.global_hotkey)
         self.process_manager.start_monitoring()
+        self._refresh_telemetry()
+        self._telemetry_timer.start()
         if self.settings.is_section_enabled("scheduler"):
             self.scheduler.start()
         self._configure_github_timer()
@@ -589,7 +710,14 @@ class MainWindow(FramelessBaseWindow):
     def _create_sys_monitor_view(self) -> QWidget:
         from src.ui.system_monitor_view import SystemMonitorView
 
-        return SystemMonitorView(self.active_theme, poll_interval_ms=self.settings.poll_interval_ms, parent=self.stack)
+        v = SystemMonitorView(self.active_theme, poll_interval_ms=self.settings.poll_interval_ms, parent=self.stack)
+        v.telemetry_updated.connect(self._on_sys_monitor_telemetry)
+        return v
+
+    def _on_sys_monitor_telemetry(self, cpu_pct: float, ram_pct: float) -> None:
+        self._last_cpu_pct = float(cpu_pct)
+        self._last_ram_pct = float(ram_pct)
+        self._update_running_count()
 
     def _create_startup_view(self) -> QWidget:
         from src.ui.startup_view import StartupView
@@ -1070,7 +1198,53 @@ class MainWindow(FramelessBaseWindow):
         else:
             self._rebuild_cards()
 
-    # ---- card grid ----
+    def _on_only_active_toggled(self, checked: bool) -> None:
+        self._only_active = bool(checked)
+        self._rebuild_cards()
+
+    def _set_view_mode(self, mode: str) -> None:
+        resolved = "list" if mode == "list" else "grid"
+        if resolved == self._view_mode:
+            return
+        self._view_mode = resolved
+        for btn, is_active in (
+            (self.view_grid_btn, resolved == "grid"),
+            (self.view_list_btn, resolved == "list"),
+        ):
+            btn.setProperty("active", is_active)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        self._rebuild_cards()
+
+    def _reset_tool_filters(self) -> None:
+        self._search_text = ""
+        self._only_active = False
+        self.title_bar.search_input.blockSignals(True)
+        self.title_bar.search_input.clear()
+        self.title_bar.search_input.blockSignals(False)
+        self.only_active_btn.blockSignals(True)
+        self.only_active_btn.setChecked(False)
+        self.only_active_btn.blockSignals(False)
+        if self._current_category != "all":
+            self.sidebar.set_active("all", emit=True)
+        else:
+            self._rebuild_cards()
+
+    def _refresh_telemetry(self) -> None:
+        mon = self._views.get("sys_monitor")
+        if mon is not None and self.stack.currentWidget() is mon:
+            # SystemMonitorView drives TitleBar telemetry directly while open
+            return
+        try:
+            import psutil
+
+            self._last_cpu_pct = float(psutil.cpu_percent(interval=None))
+            self._last_ram_pct = float(psutil.virtual_memory().percent)
+        except Exception:
+            pass
+        self._update_running_count()
+
+    # ---- card grid / list ----
     def _filtered_tools(self) -> list[ToolItem]:
         out: list[ToolItem] = []
         for t in self.tools:
@@ -1079,6 +1253,8 @@ class MainWindow(FramelessBaseWindow):
                     continue
             elif self._current_category != "all" and t.category != self._current_category:
                 continue
+            if self._only_active and self.process_manager.get_status(t.id) != ToolStatus.RUNNING:
+                continue
             if self._search_text:
                 hay = f"{t.name} {t.entry_path} {' '.join(t.process_names)}".lower()
                 if self._search_text not in hay:
@@ -1086,52 +1262,109 @@ class MainWindow(FramelessBaseWindow):
             out.append(t)
         return out
 
-    def _rebuild_cards(self) -> None:
-        self.popover.close_popover(immediate=True)
-        while self.cards_flow.count():
-            item = self.cards_flow.takeAt(0)
+    def _clear_layout_widgets(self, layout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.hide()
                 w.setParent(None)
                 w.deleteLater()
+
+    def _rebuild_cards(self) -> None:
+        self.popover.close_popover(immediate=True)
+        self._clear_layout_widgets(self.cards_flow)
+        self._clear_layout_widgets(self.list_layout)
         self._cards.clear()
         self._add_card = None
 
-        for tool in self._filtered_tools():
-            card = ToolCard(
-                tool,
-                self.active_theme,
-                self.cards_container,
-                category_label=self._category_badge_label(tool.category),
-            )
-            card.set_status(
-                self.process_manager.get_status(tool.id),
-                self.process_manager.get_detail(tool.id),
-            )
-            card.toggle_requested.connect(self._toggle_tool)
-            card.expand_requested.connect(self._on_expand_card)
-            card.check_update_requested.connect(self._check_single_github_tool)
-            if tool.source_type == "github_releases" and tool.id in self._gh_card_states:
-                st, det = self._gh_card_states[tool.id]
-                card.apply_github_visual_state(st, det)
-            card.show()
-            self._cards[tool.id] = card
-            self.cards_flow.addWidget(card)
+        filtered = self._filtered_tools()
+        if hasattr(self, "tools_count_lbl"):
+            self.tools_count_lbl.setText(f"Показано: {len(filtered)}")
 
         if hasattr(self, "gh_check_all_btn"):
             self.gh_check_all_btn.setVisible(any(t.source_type == "github_releases" for t in self.tools))
 
-        add_card = AddToolCard(self.active_theme, self.cards_container)
-        add_card.add_clicked.connect(self._show_add_menu)
-        add_card.show()
-        self._add_card = add_card
-        self.cards_flow.addWidget(add_card)
+        has_filters = bool(self._search_text or self._only_active or self._current_category != "all")
+        if not filtered:
+            if not self.tools:
+                self.empty_title_lbl.setText("Список инструментов пока пуст")
+                self.empty_sub_lbl.setText(
+                    "Добавьте локальный скрипт (.bat, .cmd, .exe), папку или установите утилиту из каталога / GitHub."
+                )
+            elif self._only_active:
+                self.empty_title_lbl.setText("Нет запущенных инструментов")
+                self.empty_sub_lbl.setText("Отключите фильтр «Только активные» или запустите нужный инструмент.")
+            else:
+                self.empty_title_lbl.setText("Ничего не найдено")
+                self.empty_sub_lbl.setText("По текущему запросу или фильтрам нет подходящих карточек.")
+            self.empty_reset_btn.setVisible(has_filters)
+            self.cards_mode_stack.setCurrentWidget(self.empty_container)
+            self._update_running_count()
+            return
 
-        self.cards_flow.invalidate()
-        self.cards_flow.activate()
-        self.cards_container.adjustSize()
-        self.cards_container.updateGeometry()
+        if self._view_mode == "list":
+            for tool in filtered:
+                row = ToolListRow(
+                    tool,
+                    self.active_theme,
+                    self.list_container,
+                    category_label=self._category_badge_label(tool.category),
+                )
+                row.set_status(
+                    self.process_manager.get_status(tool.id),
+                    self.process_manager.get_detail(tool.id),
+                )
+                row.toggle_requested.connect(self._toggle_tool)
+                row.expand_requested.connect(self._on_expand_card)
+                row.check_update_requested.connect(self._check_single_github_tool)
+                if tool.source_type == "github_releases" and tool.id in self._gh_card_states:
+                    st, det = self._gh_card_states[tool.id]
+                    row.apply_github_visual_state(st, det)
+                row.show()
+                self._cards[tool.id] = row
+                self.list_layout.addWidget(row)
+
+            list_add_btn = QPushButton("+ Добавить инструмент")
+            list_add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            list_add_btn.clicked.connect(self._show_add_menu)
+            self.list_layout.addWidget(list_add_btn)
+            self.list_layout.addStretch(1)
+            self.cards_mode_stack.setCurrentWidget(self.list_container)
+        else:
+            for tool in filtered:
+                card = ToolCard(
+                    tool,
+                    self.active_theme,
+                    self.cards_container,
+                    category_label=self._category_badge_label(tool.category),
+                )
+                card.set_status(
+                    self.process_manager.get_status(tool.id),
+                    self.process_manager.get_detail(tool.id),
+                )
+                card.toggle_requested.connect(self._toggle_tool)
+                card.expand_requested.connect(self._on_expand_card)
+                card.check_update_requested.connect(self._check_single_github_tool)
+                if tool.source_type == "github_releases" and tool.id in self._gh_card_states:
+                    st, det = self._gh_card_states[tool.id]
+                    card.apply_github_visual_state(st, det)
+                card.show()
+                self._cards[tool.id] = card
+                self.cards_flow.addWidget(card)
+
+            add_card = AddToolCard(self.active_theme, self.cards_container)
+            add_card.add_clicked.connect(self._show_add_menu)
+            add_card.show()
+            self._add_card = add_card
+            self.cards_flow.addWidget(add_card)
+
+            self.cards_flow.invalidate()
+            self.cards_flow.activate()
+            self.cards_container.adjustSize()
+            self.cards_container.updateGeometry()
+            self.cards_mode_stack.setCurrentWidget(self.cards_container)
+
         self._update_running_count()
 
     def _update_running_count(self) -> None:
@@ -1140,6 +1373,8 @@ class MainWindow(FramelessBaseWindow):
             if self.process_manager.get_status(t.id) == ToolStatus.RUNNING
         )
         self.sidebar.set_running_count(count)
+        if hasattr(self.title_bar, "set_telemetry"):
+            self.title_bar.set_telemetry(count, self._last_cpu_pct, self._last_ram_pct)
 
     def _get_tool(self, tool_id: str) -> ToolItem | None:
         return next((t for t in self.tools if t.id == tool_id), None)
@@ -1158,6 +1393,10 @@ class MainWindow(FramelessBaseWindow):
     def _show_add_menu(self) -> None:
         sender = self.sender()
         menu = QMenu(self)
+        menu.setWindowFlags(
+            menu.windowFlags() | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
+        )
+        menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         act_file = menu.addAction(tr("add.file"))
         act_custom = menu.addAction(tr("add.custom"))
         act_apps = menu.addAction(tr("add.apps"))
@@ -2310,6 +2549,8 @@ class MainWindow(FramelessBaseWindow):
     def _cleanup_all_services(self) -> None:
         self._gh_timer.stop()
         self._launcher_startup_timer.stop()
+        if hasattr(self, "_telemetry_timer"):
+            self._telemetry_timer.stop()
         self.scheduler.stop()
         self.hotkey_manager.unregister()
         if self._settings_save_timer.isActive():
